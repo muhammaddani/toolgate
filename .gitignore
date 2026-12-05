@@ -3,8 +3,8 @@
 /dist/
 *.exe
 *.out
-toolgate
-vulnerable-mcp-server
+/toolgate
+/vulnerable-mcp-server
 
 # Runtime data & local secrets
 *.db

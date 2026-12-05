@@ -1,0 +1,387 @@
+// Command toolgate is a Zero-Trust MCP Security Firewall & Human-in-the-Loop Gateway.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/muhammaddani/toolgate/internal/api"
+	"github.com/muhammaddani/toolgate/internal/audit"
+	"github.com/muhammaddani/toolgate/internal/hitl"
+	"github.com/muhammaddani/toolgate/internal/mcp"
+	"github.com/muhammaddani/toolgate/internal/pinning"
+	"github.com/muhammaddani/toolgate/internal/policy"
+)
+
+const version = "0.1.0"
+
+const starterPolicy = `version: 1
+mode: enforce
+fail_closed: true
+default_action: deny
+
+pinning:
+  enabled: true
+  lockfile: ./toolgate.lock.json
+  on_mismatch: block
+  block_poisoned_descriptions: true
+
+dlp:
+  enabled: true
+  check_entropy: true
+  entropy_threshold: 4.5
+  on_request_secret: block
+  on_response_secret: redact
+
+injection_guard:
+  enabled: true
+  on_response_injection: quarantine
+
+rate_limits:
+  default:
+    requests_per_minute: 30
+
+hitl:
+  default_ttl_seconds: 60
+
+rules:
+  - id: block-credential-files
+    tool: "fs_*"
+    match_args:
+      path: '(?i)(\.env|id_rsa|secrets?|/etc/passwd)'
+    action: deny
+    risk: critical
+    reason: "Access to credential files is forbidden."
+
+  - id: approve-sql-mutations
+    tool: "db_query"
+    match_args:
+      sql: '(?i)^\s*(DELETE|UPDATE|INSERT|DROP|ALTER)\b'
+    action: require_approval
+    approval_ttl_seconds: 90
+    risk: high
+    reason: "Database mutations require human approval."
+
+  - id: allow-sql-select
+    tool: "db_query"
+    match_args:
+      sql: '(?i)^\s*SELECT\b'
+    action: allow
+    risk: low
+    reason: "Read-only SELECT queries are permitted."
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(2)
+	}
+
+	switch os.Args[1] {
+	case "version", "--version", "-v":
+		fmt.Printf("toolgate %s\n", version)
+	case "init":
+		os.Exit(cmdInit(os.Args[2:]))
+	case "pin":
+		os.Exit(cmdPin(os.Args[2:]))
+	case "proxy":
+		os.Exit(cmdProxy(os.Args[2:]))
+	case "serve":
+		os.Exit(cmdServe(os.Args[2:]))
+	case "policy":
+		os.Exit(cmdPolicy(os.Args[2:]))
+	case "audit":
+		os.Exit(cmdAudit(os.Args[2:]))
+	case "help", "-h", "--help":
+		printUsage()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", os.Args[1])
+		printUsage()
+		os.Exit(2)
+	}
+}
+
+func printUsage() {
+	fmt.Println(`toolgate — Zero-Trust MCP Security Firewall & HITL Gateway
+
+Usage:
+  toolgate version
+  toolgate init [-o toolgate.yaml] [-f]
+  toolgate pin [--lock toolgate.lock.json] -- <upstream-cmd> [args...]
+  toolgate proxy [--policy toolgate.yaml] [--audit toolgate-audit.db] [--dashboard 127.0.0.1:8787] -- <upstream-cmd> [args...]
+  toolgate serve [--policy toolgate.yaml] [--audit toolgate-audit.db] [--listen 127.0.0.1:8787] -- <upstream-cmd> [args...]
+  toolgate policy test --policy toolgate.yaml --tool <name> [--args '{"k":"v"}']
+  toolgate audit verify [--audit toolgate-audit.db]`)
+}
+
+func cmdInit(args []string) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	outPath := fs.String("o", "toolgate.yaml", "Output path for starter policy file")
+	force := fs.Bool("f", false, "Overwrite existing file")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if _, err := os.Stat(*outPath); err == nil && !*force {
+		fmt.Fprintf(os.Stderr, "file already exists: %s (use -f to overwrite)\n", *outPath)
+		return 2
+	}
+	if err := os.WriteFile(*outPath, []byte(starterPolicy), 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to write %s: %v\n", *outPath, err)
+		return 1
+	}
+	fmt.Printf("Created starter policy: %s\n", *outPath)
+	return 0
+}
+
+func cmdPin(args []string) int {
+	fs := flag.NewFlagSet("pin", flag.ContinueOnError)
+	lockPath := fs.String("lock", "toolgate.lock.json", "Lockfile output path")
+	allowPoisoned := fs.Bool("allow-poisoned", false, "Allow pinning even if poisoning heuristics trigger")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cmdArgs := fs.Args()
+	if len(cmdArgs) == 0 {
+		fmt.Fprintln(os.Stderr, "missing upstream command: toolgate pin -- <cmd> [args...]")
+		return 2
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	upstream, err := mcp.NewStdioUpstream(ctx, cmdArgs[0], cmdArgs[1:]...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to start upstream: %v\n", err)
+		return 1
+	}
+	defer upstream.Close()
+
+	tools, err := mcp.FetchTools(ctx, upstream)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to inspect upstream tools: %v\n", err)
+		return 1
+	}
+
+	if !*allowPoisoned {
+		issues := pinning.Verify(nil, tools, true)
+		if len(issues) > 0 {
+			fmt.Fprintln(os.Stderr, "Refusing to pin: potential tool poisoning detected!")
+			for _, issue := range issues {
+				fmt.Fprintf(os.Stderr, "  - [%s] %s\n", issue.ToolName, issue.Detail)
+			}
+			return 1
+		}
+	}
+
+	lf, err := pinning.BuildLockfile(tools)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to build lockfile: %v\n", err)
+		return 1
+	}
+	if err := pinning.SaveLockfile(*lockPath, lf); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to save lockfile: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Pinned %d MCP tool(s) to %s\n", len(lf.Tools), *lockPath)
+	return 0
+}
+
+func cmdProxy(args []string) int {
+	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
+	policyPath := fs.String("policy", "toolgate.yaml", "Path to toolgate.yaml policy")
+	auditPath := fs.String("audit", "toolgate-audit.db", "Path to SQLite audit database")
+	dashboardAddr := fs.String("dashboard", "127.0.0.1:8787", "Address for embedded HITL dashboard (empty to disable)")
+	agentID := fs.String("agent", "local-agent", "Default agent identifier")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cmdArgs := fs.Args()
+	if len(cmdArgs) == 0 {
+		fmt.Fprintln(os.Stderr, "missing upstream command: toolgate proxy -- <cmd> [args...]")
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	fw, srv, cleanup, err := buildRuntime(ctx, *policyPath, *auditPath, cmdArgs)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "toolgate startup failed (fail-closed): %v\n", err)
+		return 1
+	}
+	defer cleanup()
+
+	if *dashboardAddr != "" {
+		httpSrv := &http.Server{Addr: *dashboardAddr, Handler: srv, ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			fmt.Fprintf(os.Stderr, "toolgate HITL dashboard listening at http://%s\n", *dashboardAddr)
+			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				fmt.Fprintf(os.Stderr, "dashboard server error: %v\n", err)
+			}
+		}()
+		defer httpSrv.Close()
+	}
+
+	if err := fw.ServeStdio(ctx, os.Stdin, os.Stdout, *agentID); err != nil && err != context.Canceled {
+		fmt.Fprintf(os.Stderr, "stdio proxy error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdServe(args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	policyPath := fs.String("policy", "toolgate.yaml", "Path to toolgate.yaml policy")
+	auditPath := fs.String("audit", "toolgate-audit.db", "Path to SQLite audit database")
+	listenAddr := fs.String("listen", "127.0.0.1:8787", "Address for Streamable HTTP MCP (/mcp) + Dashboard (/)")
+	agentID := fs.String("agent", "http-agent", "Default agent identifier")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cmdArgs := fs.Args()
+	if len(cmdArgs) == 0 {
+		fmt.Fprintln(os.Stderr, "missing upstream command: toolgate serve -- <cmd> [args...]")
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	fw, apiSrv, cleanup, err := buildRuntime(ctx, *policyPath, *auditPath, cmdArgs)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "toolgate startup failed (fail-closed): %v\n", err)
+		return 1
+	}
+	defer cleanup()
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", fw.HTTPHandler(*agentID))
+	mux.Handle("/", apiSrv)
+
+	httpSrv := &http.Server{Addr: *listenAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		_ = httpSrv.Close()
+	}()
+
+	fmt.Fprintf(os.Stderr, "toolgate HTTP MCP proxy (/mcp) & HITL dashboard (/) listening at http://%s\n", *listenAddr)
+	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdPolicy(args []string) int {
+	if len(args) == 0 || args[0] != "test" {
+		fmt.Fprintln(os.Stderr, "usage: toolgate policy test --policy toolgate.yaml --tool <name> [--args '{}']")
+		return 2
+	}
+	fs := flag.NewFlagSet("policy test", flag.ContinueOnError)
+	policyPath := fs.String("policy", "toolgate.yaml", "Path to toolgate.yaml")
+	toolName := fs.String("tool", "", "Tool name to evaluate")
+	argsJSON := fs.String("args", "{}", "JSON object of tool arguments")
+	if err := fs.Parse(args[1:]); err != nil || *toolName == "" {
+		fmt.Fprintln(os.Stderr, "missing required --tool flag")
+		return 2
+	}
+
+	engine, err := policy.LoadFile(*policyPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "policy error: %v\n", err)
+		return 2
+	}
+	var parsedArgs map[string]any
+	if err := json.Unmarshal([]byte(*argsJSON), &parsedArgs); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --args JSON: %v\n", err)
+		return 2
+	}
+
+	decision := engine.Evaluate(*toolName, parsedArgs)
+	out, _ := json.MarshalIndent(decision, "", "  ")
+	fmt.Println(string(out))
+	if decision.Action == policy.ActionDeny {
+		return 1
+	}
+	return 0
+}
+
+func cmdAudit(args []string) int {
+	if len(args) == 0 || args[0] != "verify" {
+		fmt.Fprintln(os.Stderr, "usage: toolgate audit verify [--audit toolgate-audit.db]")
+		return 2
+	}
+	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
+	auditPath := fs.String("audit", "toolgate-audit.db", "Path to SQLite audit database")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+
+	store, err := audit.Open(*auditPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to open audit db: %v\n", err)
+		return 2
+	}
+	defer store.Close()
+
+	res, err := store.VerifyChain()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "verification error: %v\n", err)
+		return 2
+	}
+	out, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(out))
+	if !res.Valid {
+		return 1
+	}
+	return 0
+}
+
+func buildRuntime(
+	ctx context.Context,
+	policyPath string,
+	auditPath string,
+	upstreamCmd []string,
+) (*mcp.Firewall, *api.Server, func(), error) {
+	engine, err := policy.LoadFile(policyPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	cfg := engine.Config()
+
+	var lf *pinning.Lockfile
+	if cfg.Pinning.Enabled && cfg.Pinning.Lockfile != "" {
+		lf, err = pinning.LoadLockfile(cfg.Pinning.Lockfile)
+		if err != nil && cfg.FailClosed {
+			return nil, nil, nil, fmt.Errorf("lockfile required in fail-closed mode: %w", err)
+		}
+	}
+
+	store, err := audit.Open(auditPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	upstream, err := mcp.NewStdioUpstream(ctx, upstreamCmd[0], upstreamCmd[1:]...)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, nil, err
+	}
+
+	hitlMgr := hitl.NewManager(cfg.HITL.WebhookURL)
+	fw := mcp.NewFirewall(upstream, engine, lf, hitlMgr, store)
+	apiSrv := api.NewServer(engine, store, hitlMgr)
+
+	cleanup := func() {
+		_ = upstream.Close()
+		_ = store.Close()
+	}
+	return fw, apiSrv, cleanup, nil
+}
