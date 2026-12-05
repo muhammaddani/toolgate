@@ -32,16 +32,20 @@ jobs:
       - name: Run unit & adversarial integration tests with race detector
         run: go test -race -v ./...
 
+      - name: Run firewall latency micro-benchmarks
+        run: go test -run=^$ -bench=. -benchmem -benchtime=200ms ./internal/mcp
+
       - name: Build static binaries (Linux & Windows)
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/toolgate-linux-amd64 ./cmd/toolgate
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/toolgate-windows-amd64.exe ./cmd/toolgate
           CGO_ENABLED=0 go build -o bin/vulnerable-mcp-server ./examples/vulnerable-mcp-server
 
-      - name: End-to-end CLI smoke test (pin + policy test + rug-pull block + audit verify)
+      - name: End-to-end CLI smoke test (single & multi-server pin + policy test + rug-pull block)
         run: |
           ./bin/toolgate-linux-amd64 version
           ./bin/toolgate-linux-amd64 pin --lock /tmp/toolgate.lock.json -- ./bin/vulnerable-mcp-server
+          ./bin/toolgate-linux-amd64 pin --policy examples/policies/multi-server.yaml --lock /tmp/multi.lock.json
 
           # Policy test: SELECT allowed (exit 0), DROP TABLE denied (exit 1)
           ./bin/toolgate-linux-amd64 policy test --policy examples/policies/default.yaml --tool db_query --args '{"sql":"SELECT 1"}'

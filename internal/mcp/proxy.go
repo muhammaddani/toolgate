@@ -292,6 +292,8 @@ func (f *Firewall) Handle(ctx context.Context, agentID string, msg Message) (Mes
 		return f.handleToolsList(ctx, agentID, msg), true
 	case "tools/call":
 		return f.handleToolsCall(ctx, agentID, msg), true
+	case "resources/read":
+		return f.handleResourceRead(ctx, agentID, msg), true
 	default:
 		resp, err := f.upstream.Call(ctx, msg)
 		if err != nil {
@@ -535,6 +537,114 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 	return resp
 }
 
+func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg Message) Message {
+	var params struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(msg.Params, &params); err != nil || params.URI == "" {
+		return errorResponse(msg.ID, -32602, "invalid resources/read params", nil)
+	}
+
+	cfg := f.engine.Config()
+	enforce := cfg.Mode == "enforce"
+	args := map[string]any{"uri": params.URI}
+	redactedVal, _ := f.dlp.ScanAndRedactValue(args)
+	redactedBytes, _ := json.Marshal(redactedVal)
+	redactedArgsJSON := string(redactedBytes)
+
+	if allowed, _ := f.limiter.Allow(agentID, "resource:read"); !allowed {
+		reason := "rate limit exceeded for resources/read"
+		f.recordAudit(audit.Event{
+			AgentID:      agentID,
+			ToolName:     "resource:read",
+			ArgsRedacted: redactedArgsJSON,
+			Decision:     "RATE_LIMITED",
+			RuleID:       "rate_limit",
+			Risk:         string(policy.RiskMedium),
+			Reason:       reason,
+		})
+		if enforce {
+			return errorResponse(msg.ID, CodeRateLimited, "Blocked by toolgate: "+reason, nil)
+		}
+	}
+
+	decision := f.engine.Evaluate("resource:read", args)
+	reviewer := ""
+	switch decision.Action {
+	case policy.ActionDeny:
+		f.recordAudit(audit.Event{
+			AgentID:      agentID,
+			ToolName:     "resource:read",
+			ArgsRedacted: redactedArgsJSON,
+			Decision:     "DENY",
+			RuleID:       decision.RuleID,
+			Risk:         string(decision.Risk),
+			Reason:       decision.Reason,
+		})
+		if enforce {
+			return errorResponse(msg.ID, CodePolicyDenied, "Blocked by toolgate resource policy: "+decision.Reason, nil)
+		}
+	case policy.ActionRequireApproval:
+		f.recordAudit(audit.Event{
+			AgentID:      agentID,
+			ToolName:     "resource:read",
+			ArgsRedacted: redactedArgsJSON,
+			Decision:     "REQUIRE_APPROVAL",
+			RuleID:       decision.RuleID,
+			Risk:         string(decision.Risk),
+			Reason:       decision.Reason,
+		})
+		if enforce {
+			if f.hitl == nil {
+				return errorResponse(msg.ID, CodeHITLDenied, "Blocked by toolgate: HITL manager unavailable", nil)
+			}
+			res := f.hitl.RequestApproval(ctx, hitl.Request{
+				AgentID:      agentID,
+				ToolName:     "resource:read",
+				ArgsRedacted: redactedArgsJSON,
+				RuleID:       decision.RuleID,
+				Risk:         string(decision.Risk),
+				Reason:       decision.Reason,
+			}, decision.ApprovalTTL)
+			reviewer = res.Reviewer
+			f.recordAudit(audit.Event{
+				AgentID:      agentID,
+				ToolName:     "resource:read",
+				ArgsRedacted: redactedArgsJSON,
+				Decision:     string(res.Status),
+				RuleID:       decision.RuleID,
+				Risk:         string(decision.Risk),
+				Reviewer:     res.Reviewer,
+				Reason:       res.DecisionNote,
+			})
+			if res.Status != hitl.StatusApproved {
+				return errorResponse(msg.ID, CodeHITLDenied, fmt.Sprintf("Blocked by toolgate HITL (%s)", res.Status), nil)
+			}
+		}
+	}
+
+	resp, err := f.upstream.Call(ctx, msg)
+	if err != nil {
+		return errorResponse(msg.ID, CodeInternal, fmt.Sprintf("upstream resources/read failed: %v", err), nil)
+	}
+	if resp.Error != nil {
+		return resp
+	}
+
+	resp, finalDecision, finalNote := f.inspectContentBlocks(resp, cfg, "contents")
+	f.recordAudit(audit.Event{
+		AgentID:      agentID,
+		ToolName:     "resource:read",
+		ArgsRedacted: redactedArgsJSON,
+		Decision:     finalDecision,
+		RuleID:       decision.RuleID,
+		Risk:         string(decision.Risk),
+		Reviewer:     reviewer,
+		Reason:       finalNote,
+	})
+	return resp
+}
+
 func (f *Firewall) checkToolPin(toolName string) string {
 	f.toolMu.RLock()
 	if reason, bad := f.blockedTools[toolName]; bad {
@@ -552,13 +662,17 @@ func (f *Firewall) checkToolPin(toolName string) string {
 }
 
 func (f *Firewall) inspectResponse(resp Message, cfg policy.Config) (Message, string, string) {
+	return f.inspectContentBlocks(resp, cfg, "content")
+}
+
+func (f *Firewall) inspectContentBlocks(resp Message, cfg policy.Config, fieldName string) (Message, string, string) {
 	var toolRes map[string]any
 	if err := json.Unmarshal(resp.Result, &toolRes); err != nil {
-		return resp, "ALLOW", "Tool call executed."
+		return resp, "ALLOW", "Executed safely."
 	}
-	contentSlice, ok := toolRes["content"].([]any)
+	contentSlice, ok := toolRes[fieldName].([]any)
 	if !ok {
-		return resp, "ALLOW", "Tool call executed."
+		return resp, "ALLOW", "Executed safely."
 	}
 
 	decision := "ALLOW"
@@ -608,7 +722,7 @@ func (f *Firewall) inspectResponse(resp Message, cfg policy.Config) (Message, st
 	}
 
 	if modified {
-		toolRes["content"] = contentSlice
+		toolRes[fieldName] = contentSlice
 		if b, err := json.Marshal(toolRes); err == nil {
 			resp.Result = b
 		}

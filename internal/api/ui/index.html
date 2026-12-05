@@ -72,8 +72,26 @@
   </div>
 
   <script>
+    let apiToken = localStorage.getItem('toolgate_api_token') || '';
+
+    async function apiFetch(url, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {});
+      if (apiToken) headers['Authorization'] = 'Bearer ' + apiToken;
+      const res = await fetch(url, Object.assign({}, opts, { headers }));
+      if (res.status === 401) {
+        const entered = window.prompt('toolgate API token required:');
+        if (entered) {
+          apiToken = entered.trim();
+          localStorage.setItem('toolgate_api_token', apiToken);
+          return apiFetch(url, opts);
+        }
+      }
+      return res;
+    }
+
     async function refreshStatus() {
-      const res = await fetch('/api/status');
+      const res = await apiFetch('/api/status');
+      if (!res.ok) return;
       const s = await res.json();
       const chainOk = s.audit_chain && s.audit_chain.valid;
       document.getElementById('status-badges').innerHTML = `
@@ -86,7 +104,8 @@
     }
 
     async function refreshPending() {
-      const res = await fetch('/api/approvals');
+      const res = await apiFetch('/api/approvals');
+      if (!res.ok) return;
       const data = await res.json();
       const container = document.getElementById('pending-list');
       if (!data.pending || data.pending.length === 0) {
@@ -109,7 +128,8 @@
     }
 
     async function refreshAudit() {
-      const res = await fetch('/api/audit');
+      const res = await apiFetch('/api/audit');
+      if (!res.ok) return;
       const data = await res.json();
       const tbody = document.getElementById('audit-body');
       const events = data.events || [];
@@ -131,7 +151,7 @@
     }
 
     async function decide(id, action) {
-      await fetch(`/api/approvals/${id}/${action}`, {
+      await apiFetch(`/api/approvals/${id}/${action}`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ reviewer: 'dashboard-operator', note: action + ' via HITL UI' })
@@ -140,7 +160,8 @@
     }
 
     async function verifyChain() {
-      const res = await fetch('/api/audit/verify');
+      const res = await apiFetch('/api/audit/verify');
+      if (!res.ok) return;
       const v = await res.json();
       const el = document.getElementById('verify-banner');
       el.style.color = v.valid ? '#22c55e' : '#ef4444';
@@ -156,7 +177,8 @@
       await Promise.all([refreshStatus(), refreshPending(), refreshAudit()]);
     }
 
-    const es = new EventSource('/api/events');
+    const sseUrl = apiToken ? '/api/events?token=' + encodeURIComponent(apiToken) : '/api/events';
+    const es = new EventSource(sseUrl);
     es.addEventListener('approval', () => refreshAll());
     refreshAll();
     setInterval(refreshAll, 5000);

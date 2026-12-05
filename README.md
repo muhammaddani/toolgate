@@ -14,8 +14,9 @@
 AI Agents connected to databases, filesystems, and external APIs via the **Model Context Protocol (MCP)** run under implicit trust by default. `toolgate` sits between the AI Agent and upstream MCP servers as a **fail-closed security boundary**:
 
 - **Zero Runtime Dependencies:** Single static Go binary (`CGO_ENABLED=0`) with only **2 direct third-party dependencies** (`gopkg.in/yaml.v3` + pure-Go `modernc.org/sqlite`), keeping startup latency in milliseconds and minimizing supply-chain attack surface.
+- **Multi-Server MCP Aggregation & Resource Guard:** Multiplexes multiple upstream MCP servers (`stdio` and Streamable HTTP) with automatic `<server>__<tool>` namespacing and enforces Policy-as-Code + DLP + prompt-injection quarantine on both `tools/call` and `resources/read`.
 - **Cryptographic Tool Pinning:** Locks every upstream tool's canonical SHA-256 hash in `toolgate.lock.json` and detects hidden prompt-injection instructions in tool descriptions (*rug-pull / tool poisoning defense*).
-- **Human-in-the-Loop (HITL) Dashboard Built-In:** Suspends high-risk calls (e.g., `SQL DELETE/UPDATE`) with bounded TTLs and streams real-time approval cards via SSE to an embedded dashboard (`//go:embed`) — approve or deny in one click.
+- **Human-in-the-Loop (HITL) Dashboard & Telegram Bot:** Suspends high-risk calls (e.g., `SQL DELETE/UPDATE`) with bounded TTLs and streams real-time approval cards via SSE to an embedded dashboard (`//go:embed`, optionally protected by constant-time Bearer `--api-token` auth) or interactive **Telegram Bot Approve/Deny buttons**.
 - **Tamper-Evident Audit Ledger:** Every allow, deny, redaction, quarantine, and human decision is stored in a SHA-256 hash-chained SQLite log verifiable via `toolgate audit verify`.
 
 ---
@@ -106,13 +107,21 @@ Try pinning a compromised server with `-rug-pull` — `toolgate` refuses immedia
   -- ./vulnerable-mcp-server
 ```
 
-**Streamable HTTP mode** (exposes `POST /mcp` + HITL Dashboard at `http://127.0.0.1:8787/`):
+**Streamable HTTP mode** (exposes `POST /mcp` + Bearer-protected HITL Dashboard at `http://127.0.0.1:8787/`):
 
 ```bash
 ./toolgate serve \
   --policy examples/policies/default.yaml \
   --listen 127.0.0.1:8787 \
+  --api-token "$TOOLGATE_API_TOKEN" \
   -- ./vulnerable-mcp-server
+```
+
+**Multi-server aggregation mode** (routes `workspace__*` and `analytics__*` + protects `resources/read` — see [examples/policies/multi-server.yaml](examples/policies/multi-server.yaml)):
+
+```bash
+./toolgate pin --policy examples/policies/multi-server.yaml --lock toolgate.lock.json
+./toolgate serve --policy examples/policies/multi-server.yaml --listen 127.0.0.1:8787
 ```
 
 ### 5. Verify Tamper-Evident Audit Chain
@@ -123,11 +132,25 @@ Try pinning a compromised server with `-rug-pull` — `toolgate` refuses immedia
 
 ---
 
+## Performance Benchmarks
+
+Measured via `go test -run=^$ -bench=. -benchmem ./internal/mcp` (Intel i5-10300H, Go 1.27, `CGO_ENABLED=0`):
+
+| Operation | Latency | Memory / op | Allocs / op |
+|---|---:|---:|---:|
+| Policy-as-Code Evaluation (`BenchmarkPolicyEvaluate`) | **0.86 µs** | 81 B | 4 |
+| Bidirectional DLP Scan + Redact (`BenchmarkDLPScanAndRedact`) | **37.5 µs** | 34 B | 2 |
+| Full Firewall Deny Path (`BenchmarkFirewallDenyPath`) | **57.9 µs** | 1.6 KB | 27 |
+| Full Firewall Allow Path — Pinning + Rate Limit + Req/Res DLP + Policy + Injection Guard (`BenchmarkFirewallAllowPath`) | **94.0 µs (< 0.1 ms)** | 2.5 KB | 50 |
+
+---
+
 ## Development & Testing
 
 ```bash
 go vet ./...
 go test -race -v ./...
+go test -run=^$ -bench=. -benchmem ./internal/mcp
 ```
 
 ---

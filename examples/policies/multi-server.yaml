@@ -1,0 +1,82 @@
+# Multi-server MCP aggregation example:
+# Exposes namespaced tools (`workspace__fs_read`, `analytics__db_query`, etc.)
+# and enforces resource URI + HITL + Telegram Bot approval policies.
+version: 1
+mode: enforce
+fail_closed: true
+default_action: deny
+
+servers:
+  workspace:
+    command: ./bin/vulnerable-mcp-server
+  analytics:
+    command: ./bin/vulnerable-mcp-server
+
+pinning:
+  enabled: true
+  lockfile: ./toolgate.lock.json
+  on_mismatch: block
+  block_poisoned_descriptions: true
+
+dlp:
+  enabled: true
+  check_entropy: true
+  entropy_threshold: 4.5
+  on_request_secret: block
+  on_response_secret: redact
+
+injection_guard:
+  enabled: true
+  on_response_injection: quarantine
+
+rate_limits:
+  default:
+    requests_per_minute: 30
+
+hitl:
+  default_ttl_seconds: 90
+  telegram:
+    bot_token: "" # Or set TOOLGATE_TELEGRAM_BOT_TOKEN env var
+    chat_id: ""   # Or set TOOLGATE_TELEGRAM_CHAT_ID env var
+
+rules:
+  - id: block-sensitive-resources
+    tool: "resource:read"
+    match_args:
+      uri: '(?i)(\.env|id_rsa|secrets?|/etc/passwd)'
+    action: deny
+    risk: critical
+    reason: "Sensitive resource URIs are forbidden."
+
+  - id: allow-safe-resources
+    tool: "resource:read"
+    action: allow
+    risk: low
+
+  - id: block-workspace-secrets
+    tool: "workspace__fs_*"
+    match_args:
+      path: '(?i)(\.env|id_rsa|secrets?)'
+    action: deny
+    risk: critical
+
+  - id: allow-workspace-reads
+    tool: "workspace__fs_read"
+    action: allow
+    risk: low
+
+  - id: approve-analytics-mutations
+    tool: "analytics__db_query"
+    match_args:
+      sql: '(?i)^\s*(DELETE|UPDATE|INSERT|DROP|ALTER)\b'
+    action: require_approval
+    approval_ttl_seconds: 90
+    risk: high
+    reason: "Analytics DB mutations require human approval."
+
+  - id: allow-analytics-select
+    tool: "analytics__db_query"
+    match_args:
+      sql: '(?i)^\s*SELECT\b'
+    action: allow
+    risk: low

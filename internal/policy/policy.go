@@ -35,16 +35,24 @@ const (
 
 // Config represents the root toolgate.yaml configuration.
 type Config struct {
-	Version        int                  `yaml:"version"`
-	Mode           string               `yaml:"mode"` // enforce | audit-only
-	FailClosed     bool                 `yaml:"fail_closed"`
-	DefaultAction  Action               `yaml:"default_action"` // deny | allow
-	Pinning        PinningConfig        `yaml:"pinning"`
-	DLP            DLPConfig            `yaml:"dlp"`
-	InjectionGuard InjectionGuardConfig `yaml:"injection_guard"`
-	RateLimits     RateLimitsConfig     `yaml:"rate_limits"`
-	HITL           HITLConfig           `yaml:"hitl"`
-	Rules          []Rule               `yaml:"rules"`
+	Version        int                     `yaml:"version"`
+	Mode           string                  `yaml:"mode"` // enforce | audit-only
+	FailClosed     bool                    `yaml:"fail_closed"`
+	DefaultAction  Action                  `yaml:"default_action"` // deny | allow
+	Servers        map[string]ServerConfig `yaml:"servers,omitempty"`
+	Pinning        PinningConfig           `yaml:"pinning"`
+	DLP            DLPConfig               `yaml:"dlp"`
+	InjectionGuard InjectionGuardConfig    `yaml:"injection_guard"`
+	RateLimits     RateLimitsConfig        `yaml:"rate_limits"`
+	HITL           HITLConfig              `yaml:"hitl"`
+	Rules          []Rule                  `yaml:"rules"`
+}
+
+// ServerConfig defines one upstream MCP server in multi-server aggregation mode.
+type ServerConfig struct {
+	Command string   `yaml:"command,omitempty"`
+	Args    []string `yaml:"args,omitempty"`
+	URL     string   `yaml:"url,omitempty"`
 }
 
 // PinningConfig controls cryptographic tool schema pinning.
@@ -83,8 +91,15 @@ type RateLimitRule struct {
 
 // HITLConfig configures Human-in-the-Loop approval behavior.
 type HITLConfig struct {
-	DefaultTTLSeconds int    `yaml:"default_ttl_seconds"`
-	WebhookURL        string `yaml:"webhook_url"`
+	DefaultTTLSeconds int            `yaml:"default_ttl_seconds"`
+	WebhookURL        string         `yaml:"webhook_url"`
+	Telegram          TelegramConfig `yaml:"telegram,omitempty"`
+}
+
+// TelegramConfig configures interactive Approve/Deny buttons via a Telegram Bot.
+type TelegramConfig struct {
+	BotToken string `yaml:"bot_token,omitempty"`
+	ChatID   string `yaml:"chat_id,omitempty"`
 }
 
 // Rule represents one policy rule matching a tool glob and optional argument regexes.
@@ -173,6 +188,15 @@ func validateAndCompile(cfg *Config) error {
 	}
 	if cfg.HITL.DefaultTTLSeconds <= 0 {
 		cfg.HITL.DefaultTTLSeconds = 60
+	}
+
+	for srvName, srv := range cfg.Servers {
+		if strings.TrimSpace(srvName) == "" || strings.Contains(srvName, "__") {
+			return fmt.Errorf("invalid server name %q: must be non-empty and not contain '__'", srvName)
+		}
+		if strings.TrimSpace(srv.Command) == "" && strings.TrimSpace(srv.URL) == "" {
+			return fmt.Errorf("server %q must specify either 'command' or 'url'", srvName)
+		}
 	}
 
 	seenIDs := make(map[string]struct{}, len(cfg.Rules))

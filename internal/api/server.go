@@ -2,6 +2,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -18,19 +19,26 @@ var uiFS embed.FS
 
 // Server exposes the HITL dashboard, approval actions, SSE stream, and audit verifier.
 type Server struct {
-	engine *policy.Engine
-	audit  *audit.Store
-	hitl   *hitl.Manager
-	mux    *http.ServeMux
+	engine   *policy.Engine
+	audit    *audit.Store
+	hitl     *hitl.Manager
+	apiToken string
+	mux      *http.ServeMux
 }
 
 // NewServer constructs an HTTP handler for the toolgate control plane.
-func NewServer(engine *policy.Engine, store *audit.Store, manager *hitl.Manager) *Server {
+// Passing a non-empty apiToken protects all /api/* control endpoints with constant-time Bearer auth.
+func NewServer(engine *policy.Engine, store *audit.Store, manager *hitl.Manager, apiToken ...string) *Server {
+	tok := ""
+	if len(apiToken) > 0 {
+		tok = strings.TrimSpace(apiToken[0])
+	}
 	s := &Server{
-		engine: engine,
-		audit:  store,
-		hitl:   manager,
-		mux:    http.NewServeMux(),
+		engine:   engine,
+		audit:    store,
+		hitl:     manager,
+		apiToken: tok,
+		mux:      http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -43,12 +51,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) routes() {
 	s.mux.HandleFunc("/", s.handleIndex)
 	s.mux.HandleFunc("/api/health", s.handleHealth)
-	s.mux.HandleFunc("/api/status", s.handleStatus)
-	s.mux.HandleFunc("/api/approvals", s.handleApprovals)
-	s.mux.HandleFunc("/api/approvals/", s.handleApprovalDecision)
-	s.mux.HandleFunc("/api/events", s.handleSSE)
-	s.mux.HandleFunc("/api/audit", s.handleAuditList)
-	s.mux.HandleFunc("/api/audit/verify", s.handleAuditVerify)
+	s.mux.HandleFunc("/api/status", s.requireAuth(s.handleStatus))
+	s.mux.HandleFunc("/api/approvals", s.requireAuth(s.handleApprovals))
+	s.mux.HandleFunc("/api/approvals/", s.requireAuth(s.handleApprovalDecision))
+	s.mux.HandleFunc("/api/events", s.requireAuth(s.handleSSE))
+	s.mux.HandleFunc("/api/audit", s.requireAuth(s.handleAuditList))
+	s.mux.HandleFunc("/api/audit/verify", s.requireAuth(s.handleAuditVerify))
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	if s.apiToken == "" {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		provided := ""
+		if authz := r.Header.Get("Authorization"); strings.HasPrefix(authz, "Bearer ") {
+			provided = strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
+		} else if q := r.URL.Query().Get("token"); q != "" {
+			provided = q
+		}
+		if len(provided) == 0 || subtle.ConstantTimeCompare([]byte(provided), []byte(s.apiToken)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="toolgate"`)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: valid API token required"})
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {

@@ -20,7 +20,7 @@ import (
 	"github.com/muhammaddani/toolgate/internal/policy"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 const starterPolicy = `version: 1
 mode: enforce
@@ -114,9 +114,9 @@ func printUsage() {
 Usage:
   toolgate version
   toolgate init [-o toolgate.yaml] [-f]
-  toolgate pin [--lock toolgate.lock.json] -- <upstream-cmd> [args...]
-  toolgate proxy [--policy toolgate.yaml] [--audit toolgate-audit.db] [--dashboard 127.0.0.1:8787] -- <upstream-cmd> [args...]
-  toolgate serve [--policy toolgate.yaml] [--audit toolgate-audit.db] [--listen 127.0.0.1:8787] -- <upstream-cmd> [args...]
+  toolgate pin [--policy toolgate.yaml] [--lock toolgate.lock.json] [-- <upstream-cmd> [args...]]
+  toolgate proxy [--policy toolgate.yaml] [--audit toolgate-audit.db] [--dashboard 127.0.0.1:8787] [--api-token TOKEN] [-- <upstream-cmd> [args...]]
+  toolgate serve [--policy toolgate.yaml] [--audit toolgate-audit.db] [--listen 127.0.0.1:8787] [--api-token TOKEN] [-- <upstream-cmd> [args...]]
   toolgate policy test --policy toolgate.yaml --tool <name> [--args '{"k":"v"}']
   toolgate audit verify [--audit toolgate-audit.db]`)
 }
@@ -142,21 +142,36 @@ func cmdInit(args []string) int {
 
 func cmdPin(args []string) int {
 	fs := flag.NewFlagSet("pin", flag.ContinueOnError)
+	policyPath := fs.String("policy", "", "Optional toolgate.yaml with multi-server 'servers:' section")
 	lockPath := fs.String("lock", "toolgate.lock.json", "Lockfile output path")
 	allowPoisoned := fs.Bool("allow-poisoned", false, "Allow pinning even if poisoning heuristics trigger")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cmdArgs := fs.Args()
-	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "missing upstream command: toolgate pin -- <cmd> [args...]")
-		return 2
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	upstream, err := mcp.NewStdioUpstream(ctx, cmdArgs[0], cmdArgs[1:]...)
+	var upstream mcp.Upstream
+	var err error
+	if len(cmdArgs) > 0 {
+		upstream, err = mcp.NewStdioUpstream(ctx, cmdArgs[0], cmdArgs[1:]...)
+	} else if *policyPath != "" {
+		engine, loadErr := policy.LoadFile(*policyPath)
+		if loadErr != nil {
+			fmt.Fprintf(os.Stderr, "failed to load policy: %v\n", loadErr)
+			return 1
+		}
+		if len(engine.Config().Servers) == 0 {
+			fmt.Fprintln(os.Stderr, "no servers configured in policy and no upstream command provided")
+			return 2
+		}
+		upstream, err = mcp.NewMultiUpstreamFromConfig(ctx, engine.Config().Servers)
+	} else {
+		fmt.Fprintln(os.Stderr, "provide either --policy <toolgate.yaml> (with servers) or -- <cmd> [args...]")
+		return 2
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to start upstream: %v\n", err)
 		return 1
@@ -198,20 +213,17 @@ func cmdProxy(args []string) int {
 	policyPath := fs.String("policy", "toolgate.yaml", "Path to toolgate.yaml policy")
 	auditPath := fs.String("audit", "toolgate-audit.db", "Path to SQLite audit database")
 	dashboardAddr := fs.String("dashboard", "127.0.0.1:8787", "Address for embedded HITL dashboard (empty to disable)")
+	apiToken := fs.String("api-token", os.Getenv("TOOLGATE_API_TOKEN"), "Optional Bearer token to protect dashboard API")
 	agentID := fs.String("agent", "local-agent", "Default agent identifier")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cmdArgs := fs.Args()
-	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "missing upstream command: toolgate proxy -- <cmd> [args...]")
-		return 2
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	fw, srv, cleanup, err := buildRuntime(ctx, *policyPath, *auditPath, cmdArgs)
+	fw, srv, cleanup, err := buildRuntime(ctx, *policyPath, *auditPath, *apiToken, cmdArgs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "toolgate startup failed (fail-closed): %v\n", err)
 		return 1
@@ -241,20 +253,17 @@ func cmdServe(args []string) int {
 	policyPath := fs.String("policy", "toolgate.yaml", "Path to toolgate.yaml policy")
 	auditPath := fs.String("audit", "toolgate-audit.db", "Path to SQLite audit database")
 	listenAddr := fs.String("listen", "127.0.0.1:8787", "Address for Streamable HTTP MCP (/mcp) + Dashboard (/)")
+	apiToken := fs.String("api-token", os.Getenv("TOOLGATE_API_TOKEN"), "Optional Bearer token to protect dashboard API")
 	agentID := fs.String("agent", "http-agent", "Default agent identifier")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	cmdArgs := fs.Args()
-	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "missing upstream command: toolgate serve -- <cmd> [args...]")
-		return 2
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	fw, apiSrv, cleanup, err := buildRuntime(ctx, *policyPath, *auditPath, cmdArgs)
+	fw, apiSrv, cleanup, err := buildRuntime(ctx, *policyPath, *auditPath, *apiToken, cmdArgs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "toolgate startup failed (fail-closed): %v\n", err)
 		return 1
@@ -348,6 +357,7 @@ func buildRuntime(
 	ctx context.Context,
 	policyPath string,
 	auditPath string,
+	apiToken string,
 	upstreamCmd []string,
 ) (*mcp.Firewall, *api.Server, func(), error) {
 	engine, err := policy.LoadFile(policyPath)
@@ -369,15 +379,36 @@ func buildRuntime(
 		return nil, nil, nil, err
 	}
 
-	upstream, err := mcp.NewStdioUpstream(ctx, upstreamCmd[0], upstreamCmd[1:]...)
+	var upstream mcp.Upstream
+	if len(upstreamCmd) > 0 {
+		upstream, err = mcp.NewStdioUpstream(ctx, upstreamCmd[0], upstreamCmd[1:]...)
+	} else if len(cfg.Servers) > 0 {
+		upstream, err = mcp.NewMultiUpstreamFromConfig(ctx, cfg.Servers)
+	} else {
+		_ = store.Close()
+		return nil, nil, nil, fmt.Errorf("no upstream servers configured: define 'servers:' in %s or pass '-- <cmd>'", policyPath)
+	}
 	if err != nil {
 		_ = store.Close()
 		return nil, nil, nil, err
 	}
 
 	hitlMgr := hitl.NewManager(cfg.HITL.WebhookURL)
+	tgToken := cfg.HITL.Telegram.BotToken
+	if tgToken == "" {
+		tgToken = os.Getenv("TOOLGATE_TELEGRAM_BOT_TOKEN")
+	}
+	tgChat := cfg.HITL.Telegram.ChatID
+	if tgChat == "" {
+		tgChat = os.Getenv("TOOLGATE_TELEGRAM_CHAT_ID")
+	}
+	if tgToken != "" && tgChat != "" {
+		tg := hitl.NewTelegramBridge(tgToken, tgChat, hitlMgr)
+		tg.Start(ctx)
+	}
+
 	fw := mcp.NewFirewall(upstream, engine, lf, hitlMgr, store)
-	apiSrv := api.NewServer(engine, store, hitlMgr)
+	apiSrv := api.NewServer(engine, store, hitlMgr, apiToken)
 
 	cleanup := func() {
 		_ = upstream.Close()
