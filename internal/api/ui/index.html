@@ -3,72 +3,314 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>toolgate — Zero-Trust MCP Security Firewall</title>
+  <title>toolgate — MCP Security Firewall</title>
   <style>
-    :root { --bg:#0b1020; --card:#131a2e; --border:#24304f; --text:#e5ecff; --muted:#93a4cc; --green:#22c55e; --red:#ef4444; --amber:#f59e0b; --blue:#3b82f6; }
-    * { box-sizing: border-box; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px; }
-    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
-    h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
-    .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
-    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
-    .badge { padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1c2744; border: 1px solid var(--border); }
-    .badge.ok { color: var(--green); border-color: rgba(34,197,94,.4); }
-    .badge.bad { color: var(--red); border-color: rgba(239,68,68,.4); }
-    .grid { display: grid; grid-template-columns: 1fr; gap: 20px; max-width: 1200px; margin: 0 auto; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
-    .card h2 { margin: 0 0 12px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; }
-    .approval { border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 10px; background: #0f1628; display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
-    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-    pre { background: #090e1c; padding: 8px 10px; border-radius: 6px; overflow-x: auto; margin: 8px 0 0; color: #cbd5e1; }
-    .actions { display: flex; gap: 8px; }
-    button { border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; font-size: 13px; }
-    .btn-approve { background: var(--green); color: #052e16; }
-    .btn-deny { background: var(--red); color: #fff; }
-    .btn-ghost { background: #1e293b; color: var(--text); border: 1px solid var(--border); }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
-    .pill { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; }
-    .ALLOW, .APPROVED { background: rgba(34,197,94,.16); color: var(--green); }
-    .DENY, .DENIED, .PIN_VIOLATION, .DLP_BLOCKED, .QUARANTINED, .EXPIRED { background: rgba(239,68,68,.18); color: #fca5a5; }
-    .REQUIRE_APPROVAL, .RATE_LIMITED { background: rgba(245,158,11,.18); color: #fcd34d; }
-    .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+    :root {
+      --bg: #09090b;
+      --surface: #111113;
+      --elevated: #16161a;
+      --rule: #232329;
+      --rule-strong: #32323b;
+      --ink: #ededef;
+      --muted: #8b8b96;
+      --faint: #585863;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --green: #10b981;
+      --mono: ui-monospace, "IBM Plex Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .topbar {
+      height: 52px;
+      border-bottom: 1px solid var(--rule);
+      background: var(--surface);
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+    }
+    .brand-mark {
+      width: 9px;
+      height: 9px;
+      background: var(--amber);
+      display: inline-block;
+    }
+    .brand-sub {
+      color: var(--muted);
+      font-weight: 400;
+    }
+    .top-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+    .chain-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      border: 1px solid var(--rule-strong);
+      border-radius: 3px;
+      background: var(--bg);
+    }
+    .chain-chip.ok { border-color: rgba(16,185,129,.45); color: var(--green); }
+    .chain-chip.bad { border-color: rgba(239,68,68,.5); color: var(--red); }
+    .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+    .layout {
+      max-width: 1320px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 270px minmax(0, 1fr);
+      min-height: calc(100vh - 52px);
+    }
+    .rail {
+      border-right: 1px solid var(--rule);
+      padding: 20px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .rail-title {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin: 0 0 10px;
+    }
+    .kv-list {
+      margin: 0;
+      border-top: 1px solid var(--rule);
+    }
+    .kv-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .kv-row dt { color: var(--muted); }
+    .kv-row dd { margin: 0; color: var(--ink); font-weight: 500; }
+    .val-on { color: var(--green) !important; }
+    .val-warn { color: var(--amber) !important; }
+
+    .main {
+      padding: 22px 26px;
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+      min-width: 0;
+    }
+    .panel {
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .panel-head {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--rule);
+      background: var(--elevated);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .panel-head h2 {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink);
+    }
+    .panel-body { padding: 14px 16px; }
+
+    .approval-card {
+      border: 1px solid var(--rule-strong);
+      border-left: 3px solid var(--amber);
+      background: var(--bg);
+      border-radius: 3px;
+      padding: 14px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 18px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .approval-card:last-child { margin-bottom: 0; }
+    .apr-top {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+    }
+    .apr-tool { font-size: 14px; font-weight: 600; color: var(--ink); }
+    .apr-id { font-size: 11.5px; color: var(--muted); }
+    .apr-meta { font-size: 12.5px; color: var(--muted); margin-top: 5px; }
+    pre.args {
+      margin: 10px 0 0;
+      padding: 9px 12px;
+      background: #050506;
+      border: 1px solid var(--rule);
+      border-radius: 3px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #d4d4d8;
+      overflow-x: auto;
+    }
+
+    .actions { display: flex; gap: 8px; flex-shrink: 0; }
+    button {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 7px 13px;
+      border-radius: 3px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: opacity 140ms ease, background-color 140ms ease;
+    }
+    .btn-approve { background: var(--green); color: #041d15; }
+    .btn-approve:hover { opacity: 0.9; }
+    .btn-deny { background: transparent; color: #f87171; border-color: rgba(239,68,68,.5); }
+    .btn-deny:hover { background: rgba(239,68,68,.12); }
+    .btn-ghost {
+      background: var(--bg);
+      color: var(--ink);
+      border-color: var(--rule-strong);
+    }
+    .btn-ghost:hover { border-color: var(--muted); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td {
+      text-align: left;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--rule);
+      vertical-align: top;
+    }
+    th {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      background: var(--bg);
+      font-weight: 500;
+    }
+    tbody tr:hover { background: rgba(255,255,255,.018); }
+    code { font-family: var(--mono); font-size: 12px; }
+    .tag {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 2px;
+      border: 1px solid transparent;
+      letter-spacing: 0.04em;
+    }
+    .ALLOW, .APPROVED { color: var(--green); border-color: rgba(16,185,129,.35); background: rgba(16,185,129,.08); }
+    .DENY, .DENIED, .PIN_VIOLATION, .DLP_BLOCKED, .QUARANTINED, .EXPIRED { color: #f87171; border-color: rgba(239,68,68,.38); background: rgba(239,68,68,.09); }
+    .REQUIRE_APPROVAL, .RATE_LIMITED, .HIGH { color: var(--amber); border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.09); }
+    .empty { color: var(--muted); font-family: var(--mono); font-size: 12px; padding: 6px 0; }
+    .verify-box {
+      padding: 10px 12px;
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      border-radius: 3px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: 1fr; }
+      .rail { border-right: 0; border-bottom: 1px solid var(--rule); }
+    }
   </style>
 </head>
 <body>
-  <div class="grid">
-    <header>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark"></span>
+      <span>TOOLGATE</span>
+      <span class="brand-sub">// ZERO-TRUST MCP FIREWALL</span>
+    </div>
+    <div class="top-right">
+      <span id="chain-chip" class="chain-chip"><span class="dot"></span>Checking chain…</span>
+      <button class="btn-ghost" onclick="refreshAll()">Sync</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="rail">
       <div>
-        <h1>toolgate — Zero-Trust MCP Security Firewall</h1>
-        <div class="sub">Human-in-the-Loop Approvals · Cryptographic Tool Pinning · Hash-Chained Audit Ledger</div>
+        <h3 class="rail-title">Security Posture</h3>
+        <dl class="kv-list" id="posture-list"></dl>
       </div>
-      <div class="badges" id="status-badges"></div>
-    </header>
-
-    <section class="card">
-      <h2>
-        <span>Pending Human-in-the-Loop Approvals</span>
-        <button class="btn-ghost" onclick="refreshAll()">Refresh</button>
-      </h2>
-      <div id="pending-list" class="empty">No pending approvals.</div>
-    </section>
-
-    <section class="card">
-      <h2>
-        <span>Tamper-Evident Audit Trail (SHA-256 Hash Chain)</span>
-        <button class="btn-ghost" onclick="verifyChain()">Verify Chain Integrity</button>
-      </h2>
-      <div id="verify-banner" class="sub" style="margin-bottom:10px;"></div>
-      <div style="overflow-x:auto;">
-        <table>
-          <thead>
-            <tr><th>#</th><th>Time (UTC)</th><th>Tool</th><th>Decision</th><th>Rule / Risk</th><th>Reason</th><th>Hash</th></tr>
-          </thead>
-          <tbody id="audit-body"></tbody>
-        </table>
+      <div>
+        <h3 class="rail-title">Audit Ledger Integrity</h3>
+        <div id="verify-banner" class="verify-box">SHA-256 hash chain ready for verification.</div>
+        <button class="btn-ghost" style="width:100%;margin-top:10px;" onclick="verifyChain()">Verify SHA-256 Chain</button>
       </div>
-    </section>
+    </aside>
+
+    <main class="main">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Intercepted Calls Awaiting Human Sign-Off</h2>
+          <span id="pending-counter" style="font-family:var(--mono);font-size:11px;color:var(--muted);">0 pending</span>
+        </div>
+        <div class="panel-body" id="pending-list">
+          <div class="empty">No pending tool calls in queue.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Append-Only Audit Trail (SHA-256 Linked)</h2>
+          <span id="audit-counter" style="font-family:var(--mono);font-size:11px;color:var(--muted);">0 events</span>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr><th>Seq</th><th>UTC</th><th>Tool</th><th>Decision</th><th>Rule / Risk</th><th>Detail</th><th>Event Hash</th></tr>
+            </thead>
+            <tbody id="audit-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
   </div>
 
   <script>
@@ -94,34 +336,51 @@
       if (!res.ok) return;
       const s = await res.json();
       const chainOk = s.audit_chain && s.audit_chain.valid;
-      document.getElementById('status-badges').innerHTML = `
-        <span class="badge">Mode: ${s.mode}</span>
-        <span class="badge">Default: ${s.default_action}</span>
-        <span class="badge">Pinning: ${s.pinning_enabled ? 'ON' : 'OFF'}</span>
-        <span class="badge">DLP: ${s.dlp_enabled ? 'ON' : 'OFF'}</span>
-        <span class="badge ${chainOk ? 'ok' : 'bad'}">Audit Chain: ${chainOk ? 'VERIFIED' : 'BROKEN'} (${s.audit_chain?.total_events ?? 0})</span>
+      const chip = document.getElementById('chain-chip');
+      chip.className = 'chain-chip ' + (chainOk ? 'ok' : 'bad');
+      chip.innerHTML = `<span class="dot"></span>CHAIN ${chainOk ? 'VERIFIED' : 'BROKEN'} (${s.audit_chain?.total_events ?? 0})`;
+
+      document.getElementById('posture-list').innerHTML = `
+        <div class="kv-row"><dt>Mode</dt><dd class="val-on">${String(s.mode || 'enforce').toUpperCase()}</dd></div>
+        <div class="kv-row"><dt>Default</dt><dd class="val-warn">${String(s.default_action || 'deny').toUpperCase()}</dd></div>
+        <div class="kv-row"><dt>Fail-Closed</dt><dd class="val-on">${s.fail_closed ? 'ENABLED' : 'OFF'}</dd></div>
+        <div class="kv-row"><dt>SHA-256 Pin</dt><dd class="val-on">${s.pinning_enabled ? 'LOCKED' : 'OFF'}</dd></div>
+        <div class="kv-row"><dt>DLP Guard</dt><dd class="val-on">${s.dlp_enabled ? 'ACTIVE' : 'OFF'}</dd></div>
+        <div class="kv-row"><dt>Inj. Guard</dt><dd class="val-on">${s.injection_guard ? 'QUARANTINE' : 'OFF'}</dd></div>
+        <div class="kv-row"><dt>Policy Rules</dt><dd>${s.rules_count ?? 0}</dd></div>
       `;
+      if (s.audit_chain && s.audit_chain.detail) {
+        const vb = document.getElementById('verify-banner');
+        vb.style.color = chainOk ? '#10b981' : '#ef4444';
+        vb.textContent = s.audit_chain.detail;
+      }
     }
 
     async function refreshPending() {
       const res = await apiFetch('/api/approvals');
       if (!res.ok) return;
       const data = await res.json();
+      const items = data.pending || [];
+      document.getElementById('pending-counter').textContent = `${items.length} pending`;
       const container = document.getElementById('pending-list');
-      if (!data.pending || data.pending.length === 0) {
-        container.innerHTML = '<div class="empty">No pending tool calls awaiting approval.</div>';
+      if (!items.length) {
+        container.innerHTML = '<div class="empty">No pending tool calls in queue.</div>';
         return;
       }
-      container.innerHTML = data.pending.map(item => `
-        <div class="approval">
+      container.innerHTML = items.map(item => `
+        <div class="approval-card">
           <div style="flex:1;min-width:260px;">
-            <div><strong>${item.tool_name}</strong> <span class="pill REQUIRE_APPROVAL">${item.risk.toUpperCase()}</span> <code>${item.id}</code></div>
-            <div class="sub">${item.reason} · Rule: <code>${item.rule_id}</code> · Expires: ${new Date(item.expires_at).toLocaleTimeString()}</div>
-            <pre>${escapeHtml(item.args_redacted)}</pre>
+            <div class="apr-top">
+              <span class="apr-tool">${escapeHtml(item.tool_name)}</span>
+              <span class="tag HIGH">${escapeHtml(String(item.risk || 'high').toUpperCase())}</span>
+              <span class="apr-id">${escapeHtml(item.id)}</span>
+            </div>
+            <div class="apr-meta">${escapeHtml(item.reason)} · rule <code>${escapeHtml(item.rule_id)}</code> · expires ${new Date(item.expires_at).toLocaleTimeString()}</div>
+            <pre class="args">${escapeHtml(item.args_redacted)}</pre>
           </div>
           <div class="actions">
             <button class="btn-approve" onclick="decide('${item.id}', 'approve')">Approve</button>
-            <button class="btn-deny" onclick="decide('${item.id}', 'deny')">Deny</button>
+            <button class="btn-deny" onclick="decide('${item.id}', 'deny')">Reject</button>
           </div>
         </div>
       `).join('');
@@ -131,21 +390,22 @@
       const res = await apiFetch('/api/audit');
       if (!res.ok) return;
       const data = await res.json();
-      const tbody = document.getElementById('audit-body');
       const events = data.events || [];
+      document.getElementById('audit-counter').textContent = `${events.length} events`;
+      const tbody = document.getElementById('audit-body');
       if (!events.length) {
         tbody.innerHTML = '<tr><td colspan="7" class="empty">No audit events recorded yet.</td></tr>';
         return;
       }
       tbody.innerHTML = events.map(e => `
         <tr>
-          <td>${e.seq}</td>
+          <td><code>#${e.seq}</code></td>
           <td><code>${e.timestamp.slice(11,19)}</code></td>
           <td><code>${escapeHtml(e.tool_name)}</code></td>
-          <td><span class="pill ${e.decision}">${e.decision}</span></td>
-          <td><code>${escapeHtml(e.rule_id)}</code> (${e.risk})</td>
+          <td><span class="tag ${e.decision}">${e.decision}</span></td>
+          <td><code>${escapeHtml(e.rule_id)}</code> <span style="color:var(--muted)">(${e.risk})</span></td>
           <td>${escapeHtml(e.reason)}</td>
-          <td><code>${e.event_hash.slice(0,12)}…</code></td>
+          <td><code style="color:var(--muted)">${e.event_hash.slice(0,12)}…</code></td>
         </tr>
       `).join('');
     }
@@ -154,7 +414,7 @@
       await apiFetch(`/api/approvals/${id}/${action}`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ reviewer: 'dashboard-operator', note: action + ' via HITL UI' })
+        body: JSON.stringify({ reviewer: 'operator', note: action + ' via HITL console' })
       });
       await refreshAll();
     }
@@ -164,8 +424,8 @@
       if (!res.ok) return;
       const v = await res.json();
       const el = document.getElementById('verify-banner');
-      el.style.color = v.valid ? '#22c55e' : '#ef4444';
-      el.textContent = (v.valid ? 'VERIFIED: ' : 'ALERT: ') + v.detail;
+      el.style.color = v.valid ? '#10b981' : '#ef4444';
+      el.textContent = (v.valid ? 'VERIFIED: ' : 'TAMPER ALERT: ') + v.detail;
       await refreshStatus();
     }
 
@@ -178,10 +438,14 @@
     }
 
     const sseUrl = apiToken ? '/api/events?token=' + encodeURIComponent(apiToken) : '/api/events';
-    const es = new EventSource(sseUrl);
-    es.addEventListener('approval', () => refreshAll());
-    refreshAll();
-    setInterval(refreshAll, 5000);
+    const disableSSE = new URLSearchParams(window.location.search).get('nosse') === '1';
+    refreshAll().then(() => {
+      if (!disableSSE) {
+        const es = new EventSource(sseUrl);
+        es.addEventListener('approval', () => refreshAll());
+        setInterval(refreshAll, 5000);
+      }
+    });
   </script>
 </body>
 </html>
