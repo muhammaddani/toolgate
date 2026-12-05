@@ -1,0 +1,266 @@
+// Package audit implements an append-only, SHA-256 hash-chained SQLite audit log.
+package audit
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite" // Pure-Go SQLite driver (zero CGO)
+)
+
+const genesisHash = "GENESIS"
+
+// Event represents a single tamper-evident security audit record.
+type Event struct {
+	Seq          int64  `json:"seq"`
+	Timestamp    string `json:"timestamp"`
+	AgentID      string `json:"agent_id"`
+	ToolName     string `json:"tool_name"`
+	ArgsRedacted string `json:"args_redacted"`
+	Decision     string `json:"decision"` // ALLOW | DENY | REQUIRE_APPROVAL | APPROVED | DENIED | EXPIRED | QUARANTINED | PIN_VIOLATION | RATE_LIMITED | DLP_BLOCKED
+	RuleID       string `json:"rule_id"`
+	Risk         string `json:"risk"`
+	Reviewer     string `json:"reviewer,omitempty"`
+	Reason       string `json:"reason"`
+	PrevHash     string `json:"prev_hash"`
+	EventHash    string `json:"event_hash"`
+}
+
+// VerifyResult reports the cryptographic integrity check outcome of the audit ledger.
+type VerifyResult struct {
+	Valid       bool   `json:"valid"`
+	TotalEvents int    `json:"total_events"`
+	BrokenAtSeq int64  `json:"broken_at_seq,omitempty"`
+	Detail      string `json:"detail"`
+}
+
+// Store wraps a SQLite database with serialized hash-chained writes.
+type Store struct {
+	mu sync.Mutex
+	db *sql.DB
+}
+
+// Open initializes or opens a SQLite audit log database at dsn (file path or ":memory:").
+func Open(dsn string) (*Store, error) {
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite audit db %q: %w", dsn, err)
+	}
+	db.SetMaxOpenConns(1)
+
+	schema := `
+	CREATE TABLE IF NOT EXISTS audit_events (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT,
+		timestamp TEXT NOT NULL,
+		agent_id TEXT NOT NULL,
+		tool_name TEXT NOT NULL,
+		args_redacted TEXT NOT NULL,
+		decision TEXT NOT NULL,
+		rule_id TEXT NOT NULL,
+		risk TEXT NOT NULL,
+		reviewer TEXT NOT NULL DEFAULT '',
+		reason TEXT NOT NULL,
+		prev_hash TEXT NOT NULL,
+		event_hash TEXT NOT NULL
+	);`
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init audit schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+// Close closes the underlying SQLite connection.
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+// Record appends a new event linked to the previous event's SHA-256 hash.
+func (s *Store) Record(ev Event) (Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if ev.Timestamp == "" {
+		ev.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	if ev.ArgsRedacted == "" {
+		ev.ArgsRedacted = "{}"
+	}
+
+	var prevHash string
+	var nextSeq int64
+	row := s.db.QueryRow(`SELECT seq, event_hash FROM audit_events ORDER BY seq DESC LIMIT 1`)
+	switch err := row.Scan(&nextSeq, &prevHash); err {
+	case sql.ErrNoRows:
+		nextSeq = 1
+		prevHash = genesisHash
+	case nil:
+		nextSeq++
+	default:
+		return Event{}, fmt.Errorf("query previous audit hash: %w", err)
+	}
+
+	ev.Seq = nextSeq
+	ev.PrevHash = prevHash
+	ev.EventHash = computeHash(ev)
+
+	_, err := s.db.Exec(
+		`INSERT INTO audit_events
+		 (seq, timestamp, agent_id, tool_name, args_redacted, decision, rule_id, risk, reviewer, reason, prev_hash, event_hash)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.Seq,
+		ev.Timestamp,
+		ev.AgentID,
+		ev.ToolName,
+		ev.ArgsRedacted,
+		ev.Decision,
+		ev.RuleID,
+		ev.Risk,
+		ev.Reviewer,
+		ev.Reason,
+		ev.PrevHash,
+		ev.EventHash,
+	)
+	if err != nil {
+		return Event{}, fmt.Errorf("insert audit event: %w", err)
+	}
+	return ev, nil
+}
+
+// List returns the most recent N events ordered newest-first.
+func (s *Store) List(limit int) ([]Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.Query(
+		`SELECT seq, timestamp, agent_id, tool_name, args_redacted, decision, rule_id, risk, reviewer, reason, prev_hash, event_hash
+		 FROM audit_events ORDER BY seq DESC LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list audit events: %w", err)
+	}
+	defer rows.Close()
+
+	var events []Event
+	for rows.Next() {
+		var ev Event
+		if err := rows.Scan(
+			&ev.Seq, &ev.Timestamp, &ev.AgentID, &ev.ToolName, &ev.ArgsRedacted,
+			&ev.Decision, &ev.RuleID, &ev.Risk, &ev.Reviewer, &ev.Reason,
+			&ev.PrevHash, &ev.EventHash,
+		); err != nil {
+			return nil, fmt.Errorf("scan audit event: %w", err)
+		}
+		events = append(events, ev)
+	}
+	return events, rows.Err()
+}
+
+// VerifyChain validates the entire hash chain from sequence 1 to tip.
+func (s *Store) VerifyChain() (VerifyResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(
+		`SELECT seq, timestamp, agent_id, tool_name, args_redacted, decision, rule_id, risk, reviewer, reason, prev_hash, event_hash
+		 FROM audit_events ORDER BY seq ASC`,
+	)
+	if err != nil {
+		return VerifyResult{}, fmt.Errorf("query audit chain: %w", err)
+	}
+	defer rows.Close()
+
+	expectedPrev := genesisHash
+	var expectedSeq int64 = 1
+	count := 0
+
+	for rows.Next() {
+		var ev Event
+		if err := rows.Scan(
+			&ev.Seq, &ev.Timestamp, &ev.AgentID, &ev.ToolName, &ev.ArgsRedacted,
+			&ev.Decision, &ev.RuleID, &ev.Risk, &ev.Reviewer, &ev.Reason,
+			&ev.PrevHash, &ev.EventHash,
+		); err != nil {
+			return VerifyResult{}, fmt.Errorf("scan chain row: %w", err)
+		}
+		count++
+
+		if ev.Seq != expectedSeq {
+			return VerifyResult{
+				Valid:       false,
+				TotalEvents: count,
+				BrokenAtSeq: ev.Seq,
+				Detail:      fmt.Sprintf("sequence gap/deletion detected: expected seq %d, got %d", expectedSeq, ev.Seq),
+			}, nil
+		}
+		if ev.PrevHash != expectedPrev {
+			return VerifyResult{
+				Valid:       false,
+				TotalEvents: count,
+				BrokenAtSeq: ev.Seq,
+				Detail:      fmt.Sprintf("prev_hash mismatch at seq %d", ev.Seq),
+			}, nil
+		}
+		recomputed := computeHash(ev)
+		if ev.EventHash != recomputed {
+			return VerifyResult{
+				Valid:       false,
+				TotalEvents: count,
+				BrokenAtSeq: ev.Seq,
+				Detail:      fmt.Sprintf("event_hash tampering detected at seq %d", ev.Seq),
+			}, nil
+		}
+
+		expectedPrev = ev.EventHash
+		expectedSeq++
+	}
+	if err := rows.Err(); err != nil {
+		return VerifyResult{}, err
+	}
+
+	return VerifyResult{
+		Valid:       true,
+		TotalEvents: count,
+		Detail:      fmt.Sprintf("All %d audit event(s) verified with intact SHA-256 hash chain.", count),
+	}, nil
+}
+
+func computeHash(ev Event) string {
+	payload := struct {
+		Seq          int64  `json:"seq"`
+		Timestamp    string `json:"timestamp"`
+		AgentID      string `json:"agent_id"`
+		ToolName     string `json:"tool_name"`
+		ArgsRedacted string `json:"args_redacted"`
+		Decision     string `json:"decision"`
+		RuleID       string `json:"rule_id"`
+		Risk         string `json:"risk"`
+		Reviewer     string `json:"reviewer"`
+		Reason       string `json:"reason"`
+		PrevHash     string `json:"prev_hash"`
+	}{
+		Seq:          ev.Seq,
+		Timestamp:    ev.Timestamp,
+		AgentID:      ev.AgentID,
+		ToolName:     ev.ToolName,
+		ArgsRedacted: ev.ArgsRedacted,
+		Decision:     ev.Decision,
+		RuleID:       ev.RuleID,
+		Risk:         ev.Risk,
+		Reviewer:     ev.Reviewer,
+		Reason:       ev.Reason,
+		PrevHash:     ev.PrevHash,
+	}
+	b, _ := json.Marshal(payload)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}

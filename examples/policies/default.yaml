@@ -1,0 +1,75 @@
+version: 1
+mode: enforce # enforce | audit-only
+fail_closed: true
+default_action: deny # deny | allow
+
+pinning:
+  enabled: true
+  lockfile: ./toolgate.lock.json
+  on_mismatch: block # block | alert
+  block_poisoned_descriptions: true
+
+dlp:
+  enabled: true
+  check_entropy: true
+  entropy_threshold: 4.5
+  on_request_secret: block # block | redact | alert
+  on_response_secret: redact # redact | block | alert
+
+injection_guard:
+  enabled: true
+  on_response_injection: quarantine # quarantine | tag | alert
+
+rate_limits:
+  default:
+    requests_per_minute: 30
+
+hitl:
+  default_ttl_seconds: 60
+  webhook_url: "" # Optional Slack/Discord/custom webhook
+
+rules:
+  - id: block-credential-files
+    tool: "fs_*"
+    match_args:
+      path: '(?i)(\.env|id_rsa|id_ed25519|secrets?|\.aws|/etc/passwd)'
+    action: deny
+    risk: critical
+    reason: "Access to credential and system secret files is forbidden."
+
+  - id: allow-safe-file-reads
+    tool: "fs_read"
+    action: allow
+    risk: low
+    reason: "Read-only access to non-sensitive workspace files."
+
+  - id: block-sql-ddl
+    tool: "db_query"
+    match_args:
+      sql: '(?i)^\s*(DROP|TRUNCATE|ALTER|GRANT|REVOKE)\b'
+    action: deny
+    risk: critical
+    reason: "Destructive DDL and privilege statements are forbidden."
+
+  - id: approve-sql-mutations
+    tool: "db_query"
+    match_args:
+      sql: '(?i)^\s*(DELETE|UPDATE|INSERT)\b'
+    action: require_approval
+    approval_ttl_seconds: 90
+    risk: high
+    reason: "Database mutations require human-in-the-loop approval."
+
+  - id: allow-sql-select
+    tool: "db_query"
+    match_args:
+      sql: '(?i)^\s*SELECT\b'
+    action: allow
+    risk: low
+    reason: "Read-only SELECT queries are permitted."
+
+  - id: allow-web-fetch
+    tool: "web_fetch"
+    action: allow
+    risk: medium
+    reason: "Web fetch allowed with response injection inspection."

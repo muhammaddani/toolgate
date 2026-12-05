@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>toolgate — Zero-Trust MCP Security Firewall</title>
+  <style>
+    :root { --bg:#0b1020; --card:#131a2e; --border:#24304f; --text:#e5ecff; --muted:#93a4cc; --green:#22c55e; --red:#ef4444; --amber:#f59e0b; --blue:#3b82f6; }
+    * { box-sizing: border-box; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px; }
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+    h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+    .badge { padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1c2744; border: 1px solid var(--border); }
+    .badge.ok { color: var(--green); border-color: rgba(34,197,94,.4); }
+    .badge.bad { color: var(--red); border-color: rgba(239,68,68,.4); }
+    .grid { display: grid; grid-template-columns: 1fr; gap: 20px; max-width: 1200px; margin: 0 auto; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+    .card h2 { margin: 0 0 12px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; }
+    .approval { border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 10px; background: #0f1628; display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    pre { background: #090e1c; padding: 8px 10px; border-radius: 6px; overflow-x: auto; margin: 8px 0 0; color: #cbd5e1; }
+    .actions { display: flex; gap: 8px; }
+    button { border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    .btn-approve { background: var(--green); color: #052e16; }
+    .btn-deny { background: var(--red); color: #fff; }
+    .btn-ghost { background: #1e293b; color: var(--text); border: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; }
+    .ALLOW, .APPROVED { background: rgba(34,197,94,.16); color: var(--green); }
+    .DENY, .DENIED, .PIN_VIOLATION, .DLP_BLOCKED, .QUARANTINED, .EXPIRED { background: rgba(239,68,68,.18); color: #fca5a5; }
+    .REQUIRE_APPROVAL, .RATE_LIMITED { background: rgba(245,158,11,.18); color: #fcd34d; }
+    .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  </style>
+</head>
+<body>
+  <div class="grid">
+    <header>
+      <div>
+        <h1>toolgate — Zero-Trust MCP Security Firewall</h1>
+        <div class="sub">Human-in-the-Loop Approvals · Cryptographic Tool Pinning · Hash-Chained Audit Ledger</div>
+      </div>
+      <div class="badges" id="status-badges"></div>
+    </header>
+
+    <section class="card">
+      <h2>
+        <span>Pending Human-in-the-Loop Approvals</span>
+        <button class="btn-ghost" onclick="refreshAll()">Refresh</button>
+      </h2>
+      <div id="pending-list" class="empty">No pending approvals.</div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>Tamper-Evident Audit Trail (SHA-256 Hash Chain)</span>
+        <button class="btn-ghost" onclick="verifyChain()">Verify Chain Integrity</button>
+      </h2>
+      <div id="verify-banner" class="sub" style="margin-bottom:10px;"></div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>#</th><th>Time (UTC)</th><th>Tool</th><th>Decision</th><th>Rule / Risk</th><th>Reason</th><th>Hash</th></tr>
+          </thead>
+          <tbody id="audit-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    async function refreshStatus() {
+      const res = await fetch('/api/status');
+      const s = await res.json();
+      const chainOk = s.audit_chain && s.audit_chain.valid;
+      document.getElementById('status-badges').innerHTML = `
+        <span class="badge">Mode: ${s.mode}</span>
+        <span class="badge">Default: ${s.default_action}</span>
+        <span class="badge">Pinning: ${s.pinning_enabled ? 'ON' : 'OFF'}</span>
+        <span class="badge">DLP: ${s.dlp_enabled ? 'ON' : 'OFF'}</span>
+        <span class="badge ${chainOk ? 'ok' : 'bad'}">Audit Chain: ${chainOk ? 'VERIFIED' : 'BROKEN'} (${s.audit_chain?.total_events ?? 0})</span>
+      `;
+    }
+
+    async function refreshPending() {
+      const res = await fetch('/api/approvals');
+      const data = await res.json();
+      const container = document.getElementById('pending-list');
+      if (!data.pending || data.pending.length === 0) {
+        container.innerHTML = '<div class="empty">No pending tool calls awaiting approval.</div>';
+        return;
+      }
+      container.innerHTML = data.pending.map(item => `
+        <div class="approval">
+          <div style="flex:1;min-width:260px;">
+            <div><strong>${item.tool_name}</strong> <span class="pill REQUIRE_APPROVAL">${item.risk.toUpperCase()}</span> <code>${item.id}</code></div>
+            <div class="sub">${item.reason} · Rule: <code>${item.rule_id}</code> · Expires: ${new Date(item.expires_at).toLocaleTimeString()}</div>
+            <pre>${escapeHtml(item.args_redacted)}</pre>
+          </div>
+          <div class="actions">
+            <button class="btn-approve" onclick="decide('${item.id}', 'approve')">Approve</button>
+            <button class="btn-deny" onclick="decide('${item.id}', 'deny')">Deny</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    async function refreshAudit() {
+      const res = await fetch('/api/audit');
+      const data = await res.json();
+      const tbody = document.getElementById('audit-body');
+      const events = data.events || [];
+      if (!events.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">No audit events recorded yet.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = events.map(e => `
+        <tr>
+          <td>${e.seq}</td>
+          <td><code>${e.timestamp.slice(11,19)}</code></td>
+          <td><code>${escapeHtml(e.tool_name)}</code></td>
+          <td><span class="pill ${e.decision}">${e.decision}</span></td>
+          <td><code>${escapeHtml(e.rule_id)}</code> (${e.risk})</td>
+          <td>${escapeHtml(e.reason)}</td>
+          <td><code>${e.event_hash.slice(0,12)}…</code></td>
+        </tr>
+      `).join('');
+    }
+
+    async function decide(id, action) {
+      await fetch(`/api/approvals/${id}/${action}`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ reviewer: 'dashboard-operator', note: action + ' via HITL UI' })
+      });
+      await refreshAll();
+    }
+
+    async function verifyChain() {
+      const res = await fetch('/api/audit/verify');
+      const v = await res.json();
+      const el = document.getElementById('verify-banner');
+      el.style.color = v.valid ? '#22c55e' : '#ef4444';
+      el.textContent = (v.valid ? 'VERIFIED: ' : 'ALERT: ') + v.detail;
+      await refreshStatus();
+    }
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function refreshAll() {
+      await Promise.all([refreshStatus(), refreshPending(), refreshAudit()]);
+    }
+
+    const es = new EventSource('/api/events');
+    es.addEventListener('approval', () => refreshAll());
+    refreshAll();
+    setInterval(refreshAll, 5000);
+  </script>
+</body>
+</html>

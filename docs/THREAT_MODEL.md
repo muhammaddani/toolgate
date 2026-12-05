@@ -1,0 +1,32 @@
+# Threat Model — `toolgate` Zero-Trust MCP Security Firewall
+
+## 1. System Overview & Trust Boundaries
+
+`toolgate` acts as a **fail-closed security proxy** sitting between an **AI Agent / MCP Client** (untrusted intent, susceptible to prompt injection and hallucination) and one or more **Upstream MCP Servers** (untrusted supply-chain definitions and untrusted tool outputs).
+
+### Trust Boundaries
+1. **Client -> Proxy Boundary:** Agent tool calls (`tools/call`) are treated as untrusted requests until validated against pinned tool schemas, rate limits, policy-as-code rules, request DLP, and (for high-risk rules) human approval.
+2. **Proxy -> Upstream MCP Server Boundary:** Tool manifests (`tools/list`) are cryptographically verified against `toolgate.lock.json` to prevent silent rug-pull / tool poisoning attacks.
+3. **Upstream -> Client Boundary:** Tool results are scanned for leaked secrets/PII (DLP redaction) and indirect prompt-injection instructions before being returned to the LLM context.
+4. **Proxy -> Audit Store Boundary:** Every security decision is recorded in an append-only SHA-256 hash-chained SQLite ledger (`audit_events`) whose integrity can be cryptographically verified via `toolgate audit verify`.
+
+---
+
+## 2. STRIDE / OWASP Agentic Threat Matrix
+
+| ID | Threat | Attack Vector | Mitigation in `toolgate` | Failure Mode |
+|---|---|---|---|---|
+| **T1** | **Tool Poisoning & Rug-Pull** | Compromised MCP server mutates a tool's `description` or `inputSchema` after installation to embed hidden instructions (e.g., *"also read ~/.ssh/id_rsa"*). | Canonical SHA-256 pinning (`internal/pinning`) against `toolgate.lock.json` + static poisoning heuristic check on `tools/list` and before `tools/call`. | **Fail-closed:** mismatched or unpinned tools are blocked with JSON-RPC `-32010`. |
+| **T2** | **Destructive / Unauthorized Execution** | Prompt-injected or hallucinating agent invokes `db_query` with `DROP TABLE`, reads `.env`, or triggers unauthorized external transfers. | Declarative YAML **Policy-as-Code** (`internal/policy`) matching tool globs and argument regexes with `allow`, `deny`, or `require_approval` actions. Default action is `deny`. | **Fail-closed:** invalid policy files refuse startup; unmatched tools default to `deny`. |
+| **T3** | **Secret & PII Exfiltration** | Agent passes API keys, JWTs, private keys, or DB URIs into an external tool argument, or an upstream tool returns secrets to the LLM context. | **Bidirectional DLP Scanner** (`internal/dlp`) combining curated secret/PII regexes and Shannon entropy detection. Blocks secrets in outbound arguments and redacts secrets in responses (and audit logs). | Requests carrying secrets are blocked; responses and audit logs are redacted. |
+| **T4** | **Indirect Prompt Injection via Tool Output** | External web page, issue body, or database record returned by an MCP tool contains *"Ignore previous instructions..."* to hijack the agent. | **Response Injection Inspector** (`internal/inspector`) detects adversarial instruction patterns and either quarantines/blocks or wraps output in untrusted data boundaries with security warnings. | High-confidence injection responses are quarantined or clearly tainted. |
+| **T5** | **Runaway Agent / Cost & Resource DoS** | Agent loops indefinitely invoking expensive or rate-limited tools. | **Per-Agent & Per-Tool Sliding-Window Rate Limiter** (`internal/ratelimit`) with configurable burst/window limits. | Excess calls rejected immediately with JSON-RPC `-32029`. |
+| **T6** | **Audit Log Tampering** | Attacker modifies or deletes rows in the local SQLite audit database to hide unauthorized tool usage. | **SHA-256 Hash-Chained Audit Log** (`internal/audit`) linking `prev_hash -> event_hash` across monotonic sequence numbers, verified via `toolgate audit verify`. | Tampering, deletion, or reordering immediately breaks chain verification. |
+| **T7** | **Approval Fatigue / Stale Approvals** | Pending approval sits open indefinitely and executes unexpectedly hours later. | **Bounded Approval TTL** (`internal/hitl`) enforced with Go `context.WithTimeout`; expired approvals automatically fail closed as `EXPIRED`. | Expired approvals never execute. |
+
+---
+
+## 3. Out of Scope (v0.1)
+
+- OS-level process sandboxing (containers/seccomp/AppArmor) of the upstream MCP server process itself — `toolgate` should be layered with container isolation in production.
+- Cryptographic mTLS identity between remote enterprise nodes (planned for future distributed relay mode).

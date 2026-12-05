@@ -1,0 +1,141 @@
+# toolgate
+
+**Zero-Trust MCP Security Firewall & Human-in-the-Loop Gateway** written in **Go** — ships as a **single static binary** with cryptographic tool schema pinning, Policy-as-Code, bidirectional DLP, indirect prompt-injection quarantine, SHA-256 hash-chained audit logs, and an embedded real-time HITL approval dashboard.
+
+[![CI](https://github.com/muhammaddani/toolgate/actions/workflows/ci.yml/badge.svg)](https://github.com/muhammaddani/toolgate/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Zero CGO](https://img.shields.io/badge/Build-Single%20Static%20Binary-22c55e)](#quick-start)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+---
+
+## Why `toolgate`?
+
+AI Agents connected to databases, filesystems, and external APIs via the **Model Context Protocol (MCP)** run under implicit trust by default. `toolgate` sits between the AI Agent and upstream MCP servers as a **fail-closed security boundary**:
+
+- **Zero Runtime Dependencies:** Single static Go binary (`CGO_ENABLED=0`) with only **2 direct third-party dependencies** (`gopkg.in/yaml.v3` + pure-Go `modernc.org/sqlite`), keeping startup latency in milliseconds and minimizing supply-chain attack surface.
+- **Cryptographic Tool Pinning:** Locks every upstream tool's canonical SHA-256 hash in `toolgate.lock.json` and detects hidden prompt-injection instructions in tool descriptions (*rug-pull / tool poisoning defense*).
+- **Human-in-the-Loop (HITL) Dashboard Built-In:** Suspends high-risk calls (e.g., `SQL DELETE/UPDATE`) with bounded TTLs and streams real-time approval cards via SSE to an embedded dashboard (`//go:embed`) — approve or deny in one click.
+- **Tamper-Evident Audit Ledger:** Every allow, deny, redaction, quarantine, and human decision is stored in a SHA-256 hash-chained SQLite log verifiable via `toolgate audit verify`.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Agent["AI Agent / MCP Client"] -->|"MCP (stdio / Streamable HTTP)"| Proxy["toolgate Proxy"]
+
+    subgraph Pipeline["toolgate Security Pipeline (Fail-Closed)"]
+        Proxy --> Pin["1. SHA-256 Tool Pinning & Poisoning Check"]
+        Pin --> RL["2. Sliding-Window Rate Limiter"]
+        RL --> DLPIn["3. Request DLP Scanner"]
+        DLPIn --> Policy["4. YAML Policy-as-Code Engine"]
+        Policy --> HITL{"Action?"}
+    end
+
+    HITL -->|"Allow"| Upstream["Upstream MCP Server"]
+    HITL -->|"Deny"| Block["JSON-RPC Security Error"]
+    HITL -->|"Require Approval"| Queue["HITL Queue (TTL) + Embedded Web UI"]
+    Queue -->|"Approved"| Upstream
+    Queue -->|"Denied / Expired"| Block
+
+    Upstream --> Out["5. Response DLP Redaction & Indirect Injection Quarantine"]
+    Out --> Agent
+
+    Policy -.-> Audit["SHA-256 Hash-Chained SQLite Audit Log"]
+    Queue -.-> Audit
+    Out -.-> Audit
+```
+
+---
+
+## Threat Model Coverage
+
+See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the complete threat matrix.
+
+| ID | Threat | Mitigation in `toolgate` |
+|---|---|---|
+| **T1** | Tool Poisoning & Rug-Pull | Canonical SHA-256 pinning (`toolgate.lock.json`) + description poisoning heuristics |
+| **T2** | Destructive / Unauthorized Execution | Fail-closed YAML Policy-as-Code (`allow` / `deny` / `require_approval`, default `deny`) |
+| **T3** | Secret & PII Exfiltration | Bidirectional DLP (AWS/GitHub/API keys, JWTs, DB URIs, private keys, NIK/SSN + Shannon entropy) |
+| **T4** | Indirect Prompt Injection via Tool Output | Response Inspector quarantines or taint-tags injected instructions & markdown tracking images |
+| **T5** | Runaway Agent / Cost DoS | Per-agent, per-tool sliding-window rate limiter |
+| **T6** | Audit Log Tampering | Append-only SHA-256 hash chain + `toolgate audit verify` |
+
+---
+
+## Quick Start
+
+### 1. Build Static Binaries
+
+```bash
+go build -o toolgate ./cmd/toolgate
+go build -o vulnerable-mcp-server ./examples/vulnerable-mcp-server
+```
+
+### 2. Pin Trusted Upstream Tool Definitions
+
+```bash
+./toolgate pin --lock toolgate.lock.json -- ./vulnerable-mcp-server
+```
+
+Try pinning a compromised server with `-rug-pull` — `toolgate` refuses immediately:
+
+```bash
+./toolgate pin --lock poisoned.lock.json -- ./vulnerable-mcp-server -rug-pull
+# Refusing to pin: potential tool poisoning detected!
+```
+
+### 3. Dry-Run Policy Rules in CI
+
+```bash
+./toolgate policy test --policy examples/policies/default.yaml --tool db_query --args '{"sql":"SELECT id FROM users"}'
+./toolgate policy test --policy examples/policies/default.yaml --tool db_query --args '{"sql":"DELETE FROM users"}'
+./toolgate policy test --policy examples/policies/default.yaml --tool db_query --args '{"sql":"DROP TABLE users"}'
+```
+
+### 4. Run the Firewall + Embedded HITL Dashboard
+
+**Stdio mode** (drop-in wrapper for Claude Desktop / Cursor / local MCP clients):
+
+```bash
+./toolgate proxy \
+  --policy examples/policies/default.yaml \
+  --dashboard 127.0.0.1:8787 \
+  -- ./vulnerable-mcp-server
+```
+
+**Streamable HTTP mode** (exposes `POST /mcp` + HITL Dashboard at `http://127.0.0.1:8787/`):
+
+```bash
+./toolgate serve \
+  --policy examples/policies/default.yaml \
+  --listen 127.0.0.1:8787 \
+  -- ./vulnerable-mcp-server
+```
+
+### 5. Verify Tamper-Evident Audit Chain
+
+```bash
+./toolgate audit verify --audit toolgate-audit.db
+```
+
+---
+
+## Development & Testing
+
+```bash
+go vet ./...
+go test -race -v ./...
+```
+
+---
+
+## Companion Project
+
+Pairs with [`redprobe`](https://github.com/muhammaddani/redprobe) (**Pre-Deploy / Shift-Left AI Red-Team CI Gate**) to form a complete AI security stack: `redprobe` tests AI applications before deployment, while `toolgate` protects and audits AI agents at runtime.
+
+## License
+
+MIT © [Muhammad Dani Noar](https://github.com/muhammaddani)

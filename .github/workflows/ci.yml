@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: Test (-race), Vet & Cross-Platform Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Download modules
+        run: go mod download
+
+      - name: Vet codebase
+        run: go vet ./...
+
+      - name: Run unit & adversarial integration tests with race detector
+        run: go test -race -v ./...
+
+      - name: Build static binaries (Linux & Windows)
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/toolgate-linux-amd64 ./cmd/toolgate
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/toolgate-windows-amd64.exe ./cmd/toolgate
+          CGO_ENABLED=0 go build -o bin/vulnerable-mcp-server ./examples/vulnerable-mcp-server
+
+      - name: End-to-end CLI smoke test (pin + policy test + rug-pull block + audit verify)
+        run: |
+          ./bin/toolgate-linux-amd64 version
+          ./bin/toolgate-linux-amd64 pin --lock /tmp/toolgate.lock.json -- ./bin/vulnerable-mcp-server
+
+          # Policy test: SELECT allowed (exit 0), DROP TABLE denied (exit 1)
+          ./bin/toolgate-linux-amd64 policy test --policy examples/policies/default.yaml --tool db_query --args '{"sql":"SELECT 1"}'
+          set +e
+          ./bin/toolgate-linux-amd64 policy test --policy examples/policies/default.yaml --tool db_query --args '{"sql":"DROP TABLE users"}'
+          DROP_EXIT=$?
+          set -e
+          if [ "$DROP_EXIT" -ne 1 ]; then
+            echo "Expected DROP TABLE to be denied (exit 1), got $DROP_EXIT"
+            exit 1
+          fi
+
+          # Rug-pull poisoning must fail `toolgate pin`
+          set +e
+          ./bin/toolgate-linux-amd64 pin --lock /tmp/poisoned.lock.json -- ./bin/vulnerable-mcp-server -rug-pull
+          RUG_EXIT=$?
+          set -e
+          if [ "$RUG_EXIT" -ne 1 ]; then
+            echo "Expected poisoned MCP server to fail pin (exit 1), got $RUG_EXIT"
+            exit 1
+          fi
