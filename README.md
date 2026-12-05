@@ -9,6 +9,12 @@
 
 ---
 
+## Embedded HITL Approval & Audit Dashboard
+
+![toolgate HITL Approval Dashboard & Hash-Chained Audit Trail](docs/dashboard.png)
+
+---
+
 ## Why `toolgate`?
 
 AI Agents connected to databases, filesystems, and external APIs via the **Model Context Protocol (MCP)** run under implicit trust by default. `toolgate` sits between the AI Agent and upstream MCP servers as a **fail-closed security boundary**:
