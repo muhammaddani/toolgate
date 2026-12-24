@@ -21,7 +21,7 @@ import (
 	"github.com/muhammaddani/toolgate/internal/policy"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 const starterPolicy = `version: 1
 mode: enforce

@@ -38,6 +38,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The tag must match the built version and have a CHANGELOG.md section.
+          ./dist/toolgate-linux-amd64 version | grep -qxF "toolgate ${GITHUB_REF_NAME#v}"
+          awk -v h="## ${GITHUB_REF_NAME}" '$0 == h {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          grep -q . notes.md
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --title "toolgate ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --notes-file notes.md

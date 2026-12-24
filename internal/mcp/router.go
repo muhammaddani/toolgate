@@ -128,7 +128,7 @@ func (m *MultiUpstream) fanoutInitialize(ctx context.Context, msg Message) (Mess
 		},
 		"serverInfo": map[string]any{
 			"name":    "toolgate-router",
-			"version": "0.2.0",
+			"version": "0.3.0",
 			"servers": m.order,
 		},
 	})
