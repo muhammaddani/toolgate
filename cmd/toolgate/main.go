@@ -99,6 +99,8 @@ func main() {
 		os.Exit(cmdPolicy(os.Args[2:]))
 	case "audit":
 		os.Exit(cmdAudit(os.Args[2:]))
+	case "mcp":
+		os.Exit(cmdMCP(os.Args[2:]))
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -118,7 +120,8 @@ Usage:
   toolgate proxy [--policy toolgate.yaml] [--audit toolgate-audit.db] [--dashboard 127.0.0.1:8787] [--api-token TOKEN] [-- <upstream-cmd> [args...]]
   toolgate serve [--policy toolgate.yaml] [--audit toolgate-audit.db] [--listen 127.0.0.1:8787] [--api-token TOKEN] [-- <upstream-cmd> [args...]]
   toolgate policy test --policy toolgate.yaml --tool <name> [--args '{"k":"v"}']
-  toolgate audit verify [--audit toolgate-audit.db]`)
+  toolgate audit verify [--audit toolgate-audit.db]
+  toolgate mcp [--policy toolgate.yaml] [--audit toolgate-audit.db]`)
 }
 
 func cmdInit(args []string) int {
