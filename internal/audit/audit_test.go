@@ -51,3 +51,20 @@ func TestHashChainedAuditDetectsTampering(t *testing.T) {
 		t.Fatalf("expected tampering detected at seq 2, got %+v", tampered)
 	}
 }
+
+func TestOpenReadOnlyRejectsWrites(t *testing.T) {
+	path := t.TempDir() + "/audit.db"
+	w, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	ro, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if _, err := ro.Record(Event{ToolName: "x"}); err == nil {
+		t.Fatal("write succeeded through a read-only store")
+	}
+}

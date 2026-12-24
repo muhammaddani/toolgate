@@ -20,7 +20,7 @@
 
 AI Agents connected to databases, filesystems, and external APIs via the **Model Context Protocol (MCP)** run under implicit trust by default. `toolgate` sits between the AI Agent and upstream MCP servers as a **fail-closed security boundary**:
 
-- **Zero Runtime Dependencies:** Single static Go binary (`CGO_ENABLED=0`) with only **2 direct third-party dependencies** (`gopkg.in/yaml.v3` + pure-Go `modernc.org/sqlite`), keeping startup latency in milliseconds and minimizing supply-chain attack surface.
+- **Zero Runtime Dependencies:** Single static Go binary (`CGO_ENABLED=0`) with only **3 direct third-party dependencies** (`gopkg.in/yaml.v3`, pure-Go `modernc.org/sqlite`, and the official MCP Go SDK), keeping startup latency in milliseconds and minimizing supply-chain attack surface.
 - **Multi-Server MCP Aggregation & Resource Guard:** Multiplexes multiple upstream MCP servers (`stdio` and Streamable HTTP) with automatic `<server>__<tool>` namespacing and enforces Policy-as-Code + DLP + prompt-injection quarantine on both `tools/call` and `resources/read`.
 - **Cryptographic Tool Pinning:** Locks every upstream tool's canonical SHA-256 hash in `toolgate.lock.json` and detects hidden prompt-injection instructions in tool descriptions (*rug-pull / tool poisoning defense*).
 - **Human-in-the-Loop (HITL) Dashboard & Telegram Bot:** Suspends high-risk calls (e.g., `SQL DELETE/UPDATE`) with bounded TTLs and streams real-time approval cards via SSE to an embedded dashboard (`//go:embed`, optionally protected by constant-time Bearer `--api-token` auth) or interactive **Telegram Bot Approve/Deny buttons**.
@@ -139,6 +139,23 @@ The operator token (`--api-token`) approves calls; the agent token (`--mcp-token
 ```bash
 ./toolgate audit verify --audit toolgate-audit.db
 ```
+
+### 6. Inspect toolgate from an MCP Client (Read-Only)
+
+`toolgate mcp` is a separate stdio MCP server that lets an assistant explain policy decisions and check the audit log:
+
+```bash
+./toolgate mcp --policy toolgate.yaml --audit toolgate-audit.db
+```
+
+| Tool | What it does |
+|---|---|
+| `policy_test` | Reports whether a call would be allowed, denied, or held for approval, without executing it |
+| `policy_summary` | Lists the mode, default action, enabled guards, and rules (argument patterns are omitted) |
+| `audit_verify` | Verifies the SHA-256 hash chain of the audit log |
+| `audit_recent` | Lists recent decisions without call arguments or agent identities |
+
+It cannot approve calls, run upstream tools, or write files, and it needs no credentials. `policy_test` does let a client probe the policy without leaving audit entries, so connect it only to clients you would let read the policy.
 
 ---
 
