@@ -314,7 +314,8 @@
   </div>
 
   <script>
-    let apiToken = localStorage.getItem('toolgate_api_token') || '';
+    localStorage.removeItem('toolgate_api_token'); // older versions persisted it
+    let apiToken = sessionStorage.getItem('toolgate_api_token') || '';
 
     async function apiFetch(url, opts = {}) {
       const headers = Object.assign({}, opts.headers || {});
@@ -324,7 +325,7 @@
         const entered = window.prompt('toolgate API token required:');
         if (entered) {
           apiToken = entered.trim();
-          localStorage.setItem('toolgate_api_token', apiToken);
+          sessionStorage.setItem('toolgate_api_token', apiToken);
           return apiFetch(url, opts);
         }
       }
@@ -402,8 +403,8 @@
           <td><code>#${e.seq}</code></td>
           <td><code>${e.timestamp.slice(11,19)}</code></td>
           <td><code>${escapeHtml(e.tool_name)}</code></td>
-          <td><span class="tag ${e.decision}">${e.decision}</span></td>
-          <td><code>${escapeHtml(e.rule_id)}</code> <span style="color:var(--muted)">(${e.risk})</span></td>
+          <td><span class="tag ${escapeHtml(e.decision)}">${escapeHtml(e.decision)}</span></td>
+          <td><code>${escapeHtml(e.rule_id)}</code> <span style="color:var(--muted)">(${escapeHtml(e.risk)})</span></td>
           <td>${escapeHtml(e.reason)}</td>
           <td><code style="color:var(--muted)">${e.event_hash.slice(0,12)}…</code></td>
         </tr>
@@ -437,12 +438,31 @@
       await Promise.all([refreshStatus(), refreshPending(), refreshAudit()]);
     }
 
-    const sseUrl = apiToken ? '/api/events?token=' + encodeURIComponent(apiToken) : '/api/events';
+    // fetch() rather than EventSource, so the token travels in a header and never in a URL.
+    async function streamEvents() {
+      for (;;) {
+        try {
+          const res = await apiFetch('/api/events');
+          if (res.ok) {
+            const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+            let buf = '';
+            for (;;) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              const frames = (buf + value).split('\n\n');
+              buf = frames.pop();
+              if (frames.some(f => f.startsWith('event: approval'))) refreshAll();
+            }
+          }
+        } catch (_) { /* connection dropped: retry below */ }
+        await new Promise(r => setTimeout(r, 3000));
+      }
+    }
+
     const disableSSE = new URLSearchParams(window.location.search).get('nosse') === '1';
     refreshAll().then(() => {
       if (!disableSSE) {
-        const es = new EventSource(sseUrl);
-        es.addEventListener('approval', () => refreshAll());
+        streamEvents();
         setInterval(refreshAll, 5000);
       }
     });

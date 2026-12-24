@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 
@@ -60,23 +61,56 @@ func (s *Server) routes() {
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
-	if s.apiToken == "" {
+	return RequireBearer(s.apiToken, next).ServeHTTP
+}
+
+// Protect rejects cross-origin state-changing browser requests. When loopbackOnly is set it
+// also rejects non-loopback Host headers, which stops DNS rebinding against an open listener.
+func Protect(next http.Handler, loopbackOnly bool) http.Handler {
+	h := http.NewCrossOriginProtection().Handler(next)
+	if !loopbackOnly {
+		return h
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !IsLoopbackHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// IsLoopbackHost reports whether a host or host:port names the local machine.
+func IsLoopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// RequireBearer enforces constant-time Bearer auth; an empty token disables the check.
+func RequireBearer(token string, next http.Handler) http.Handler {
+	if token == "" {
 		return next
 	}
-	return func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		provided := ""
 		if authz := r.Header.Get("Authorization"); strings.HasPrefix(authz, "Bearer ") {
 			provided = strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
-		} else if q := r.URL.Query().Get("token"); q != "" {
-			provided = q
 		}
-		if len(provided) == 0 || subtle.ConstantTimeCompare([]byte(provided), []byte(s.apiToken)) != 1 {
+		if len(provided) == 0 || subtle.ConstantTimeCompare([]byte(provided), []byte(token)) != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="toolgate"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: valid API token required"})
 			return
 		}
-		next(w, r)
-	}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -92,6 +126,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	_, _ = w.Write(data)
 }
 
@@ -142,7 +178,7 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request) 
 		Reviewer string `json:"reviewer"`
 		Note     string `json:"note"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&body)
 
 	req, err := s.hitl.Decide(id, action == "approve", body.Reviewer, body.Note)
 	if err != nil {

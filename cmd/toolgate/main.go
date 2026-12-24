@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -72,7 +73,7 @@ rules:
   - id: allow-sql-select
     tool: "db_query"
     match_args:
-      sql: '(?i)^\s*SELECT\b'
+      sql: '(?i)^\s*SELECT\b[^;]*;?\s*$'
     action: allow
     risk: low
     reason: "Read-only SELECT queries are permitted."
@@ -116,7 +117,7 @@ Usage:
   toolgate init [-o toolgate.yaml] [-f]
   toolgate pin [--policy toolgate.yaml] [--lock toolgate.lock.json] [-- <upstream-cmd> [args...]]
   toolgate proxy [--policy toolgate.yaml] [--audit toolgate-audit.db] [--dashboard 127.0.0.1:8787] [--api-token TOKEN] [-- <upstream-cmd> [args...]]
-  toolgate serve [--policy toolgate.yaml] [--audit toolgate-audit.db] [--listen 127.0.0.1:8787] [--api-token TOKEN] [-- <upstream-cmd> [args...]]
+  toolgate serve [--policy toolgate.yaml] [--audit toolgate-audit.db] [--listen 127.0.0.1:8787] [--api-token TOKEN] [--mcp-token TOKEN] [-- <upstream-cmd> [args...]]
   toolgate policy test --policy toolgate.yaml --tool <name> [--args '{"k":"v"}']
   toolgate audit verify [--audit toolgate-audit.db]`)
 }
@@ -223,6 +224,14 @@ func cmdProxy(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	*apiToken = strings.TrimSpace(*apiToken)
+	if *dashboardAddr != "" {
+		if err := checkExposure(*dashboardAddr, *apiToken); err != nil {
+			fmt.Fprintf(os.Stderr, "toolgate startup failed (fail-closed): %v\n", err)
+			return 1
+		}
+	}
+
 	fw, srv, cleanup, err := buildRuntime(ctx, *policyPath, *auditPath, *apiToken, cmdArgs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "toolgate startup failed (fail-closed): %v\n", err)
@@ -231,7 +240,7 @@ func cmdProxy(args []string) int {
 	defer cleanup()
 
 	if *dashboardAddr != "" {
-		httpSrv := &http.Server{Addr: *dashboardAddr, Handler: srv, ReadHeaderTimeout: 10 * time.Second}
+		httpSrv := &http.Server{Addr: *dashboardAddr, Handler: api.Protect(srv, *apiToken == ""), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 		go func() {
 			fmt.Fprintf(os.Stderr, "toolgate HITL dashboard listening at http://%s\n", *dashboardAddr)
 			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -254,6 +263,7 @@ func cmdServe(args []string) int {
 	auditPath := fs.String("audit", "toolgate-audit.db", "Path to SQLite audit database")
 	listenAddr := fs.String("listen", "127.0.0.1:8787", "Address for Streamable HTTP MCP (/mcp) + Dashboard (/)")
 	apiToken := fs.String("api-token", os.Getenv("TOOLGATE_API_TOKEN"), "Optional Bearer token to protect dashboard API")
+	mcpToken := fs.String("mcp-token", os.Getenv("TOOLGATE_MCP_TOKEN"), "Bearer token agents must send to /mcp (must differ from --api-token)")
 	agentID := fs.String("agent", "http-agent", "Default agent identifier")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -263,6 +273,12 @@ func cmdServe(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	*apiToken, *mcpToken = strings.TrimSpace(*apiToken), strings.TrimSpace(*mcpToken)
+	if err := checkServeAuth(*listenAddr, *apiToken, *mcpToken); err != nil {
+		fmt.Fprintf(os.Stderr, "toolgate startup failed (fail-closed): %v\n", err)
+		return 1
+	}
+
 	fw, apiSrv, cleanup, err := buildRuntime(ctx, *policyPath, *auditPath, *apiToken, cmdArgs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "toolgate startup failed (fail-closed): %v\n", err)
@@ -271,10 +287,10 @@ func cmdServe(args []string) int {
 	defer cleanup()
 
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", fw.HTTPHandler(*agentID))
+	mux.Handle("/mcp", api.RequireBearer(*mcpToken, fw.HTTPHandler(*agentID)))
 	mux.Handle("/", apiSrv)
 
-	httpSrv := &http.Server{Addr: *listenAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	httpSrv := &http.Server{Addr: *listenAddr, Handler: api.Protect(mux, *apiToken == "" || *mcpToken == ""), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	go func() {
 		<-ctx.Done()
 		_ = httpSrv.Close()
@@ -286,6 +302,33 @@ func cmdServe(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// checkExposure refuses to serve the approval dashboard beyond loopback without a token.
+func checkExposure(addr, apiToken string) error {
+	if apiToken != "" {
+		return nil
+	}
+	if !api.IsLoopbackHost(addr) {
+		return fmt.Errorf("%s is reachable from the network: set --api-token or TOOLGATE_API_TOKEN", addr)
+	}
+	fmt.Fprintln(os.Stderr, "warning: no --api-token set; any local process, including the agent, can approve its own calls")
+	return nil
+}
+
+// checkServeAuth additionally covers /mcp. The two tokens must differ, otherwise an agent
+// could use its own credential to approve its own calls.
+func checkServeAuth(addr, apiToken, mcpToken string) error {
+	if err := checkExposure(addr, apiToken); err != nil {
+		return err
+	}
+	if mcpToken == "" && !api.IsLoopbackHost(addr) {
+		return fmt.Errorf("%s is reachable from the network: set --mcp-token or TOOLGATE_MCP_TOKEN", addr)
+	}
+	if mcpToken != "" && mcpToken == apiToken {
+		return fmt.Errorf("--mcp-token and --api-token must be different")
+	}
+	return nil
 }
 
 func cmdPolicy(args []string) int {

@@ -33,7 +33,16 @@ const (
 	CodeHITLDenied   = -32022
 	CodeRateLimited  = -32029
 	CodeInternal     = -32603
+
+	codeMethodNotAllowed = -32601
 )
+
+// maxMessageBytes bounds a single JSON-RPC message on every transport.
+const maxMessageBytes = 10 * 1024 * 1024
+
+// pinRecheckInterval bounds how long a verified upstream tool manifest is trusted
+// before tools/call re-fetches and re-verifies it.
+const pinRecheckInterval = time.Minute
 
 // Message represents a JSON-RPC 2.0 request, notification, or response.
 type Message struct {
@@ -223,7 +232,7 @@ func (h *HTTPUpstream) Call(ctx context.Context, msg Message) (Message, error) {
 	defer resp.Body.Close()
 
 	var out Message
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMessageBytes)).Decode(&out); err != nil {
 		return Message{}, fmt.Errorf("decode HTTP MCP response: %w", err)
 	}
 	return out, nil
@@ -250,6 +259,9 @@ type Firewall struct {
 
 	toolMu       sync.RWMutex
 	blockedTools map[string]string // toolName -> violation reason
+
+	verifyMu     sync.Mutex
+	lastVerified time.Time
 }
 
 // NewFirewall wires all security subsystems around an Upstream MCP server.
@@ -283,8 +295,17 @@ func (f *Firewall) Handle(ctx context.Context, agentID string, msg Message) (Mes
 		msg.JSONRPC = "2.0"
 	}
 	if len(msg.ID) == 0 {
-		_ = f.upstream.Notify(ctx, msg)
+		// Only genuine notifications may skip the pipeline. Forwarding an ID-less
+		// "tools/call" would execute it upstream without any policy decision.
+		if strings.HasPrefix(msg.Method, "notifications/") {
+			_ = f.upstream.Notify(ctx, msg)
+		} else {
+			f.recordMethodDenied(agentID, msg.Method, "request sent without an id")
+		}
 		return Message{}, false
+	}
+	if msg.Method == "" {
+		return Message{}, false // a stray response, not a request
 	}
 
 	switch msg.Method {
@@ -294,13 +315,80 @@ func (f *Firewall) Handle(ctx context.Context, agentID string, msg Message) (Mes
 		return f.handleToolsCall(ctx, agentID, msg), true
 	case "resources/read":
 		return f.handleResourceRead(ctx, agentID, msg), true
+	case "prompts/get", "completion/complete":
+		return f.handleInspectedPassthrough(ctx, agentID, msg), true
+	case "initialize", "ping", "logging/setLevel",
+		"resources/list", "resources/templates/list", "prompts/list":
+		return f.passthrough(ctx, msg), true
 	default:
-		resp, err := f.upstream.Call(ctx, msg)
-		if err != nil {
-			return errorResponse(msg.ID, CodeInternal, fmt.Sprintf("upstream error: %v", err), nil), true
+		// Fail closed: a method the pipeline does not understand cannot be policed.
+		f.recordMethodDenied(agentID, msg.Method, "method is not supported by toolgate")
+		if f.engine.Config().Mode == "enforce" {
+			return errorResponse(msg.ID, codeMethodNotAllowed, fmt.Sprintf("Blocked by toolgate: method %q is not supported", msg.Method), nil), true
 		}
-		return resp, true
+		return f.passthrough(ctx, msg), true
 	}
+}
+
+func (f *Firewall) recordMethodDenied(agentID, method, reason string) {
+	f.recordAudit(audit.Event{
+		AgentID:  agentID,
+		ToolName: "method:" + method,
+		Decision: "DENY",
+		RuleID:   "method_allowlist",
+		Risk:     string(policy.RiskHigh),
+		Reason:   reason,
+	})
+}
+
+func (f *Firewall) passthrough(ctx context.Context, msg Message) Message {
+	resp, err := f.upstream.Call(ctx, msg)
+	if err != nil {
+		return errorResponse(msg.ID, CodeInternal, fmt.Sprintf("upstream error: %v", err), nil)
+	}
+	return resp
+}
+
+// handleInspectedPassthrough forwards methods that carry free-form text in both directions,
+// applying request DLP and response DLP + injection inspection.
+func (f *Firewall) handleInspectedPassthrough(ctx context.Context, agentID string, msg Message) Message {
+	cfg := f.engine.Config()
+	if cfg.DLP.Enabled && len(msg.Params) > 0 {
+		params, err := decodeJSON(msg.Params)
+		if err != nil {
+			return errorResponse(msg.ID, -32602, "invalid params", nil)
+		}
+		redacted, matches := f.dlp.ScanAndRedactValue(params)
+		if len(matches) > 0 && cfg.DLP.OnRequestSecret != "alert" {
+			b, _ := json.Marshal(redacted)
+			f.recordAudit(audit.Event{
+				AgentID:      agentID,
+				ToolName:     "method:" + msg.Method,
+				ArgsRedacted: string(b),
+				Decision:     "DLP_BLOCKED",
+				RuleID:       "dlp/request",
+				Risk:         string(policy.RiskCritical),
+				Reason:       "sensitive secret/PII detected in request params",
+			})
+			if cfg.Mode == "enforce" {
+				return errorResponse(msg.ID, CodeDLPBlocked, "Blocked by toolgate DLP: sensitive secret/PII detected in params", nil)
+			}
+		}
+	}
+	resp := f.passthrough(ctx, msg)
+	if resp.Error != nil {
+		return f.inspectError(resp, cfg)
+	}
+	resp, decision, note := f.inspectResponse(resp, cfg)
+	f.recordAudit(audit.Event{
+		AgentID:  agentID,
+		ToolName: "method:" + msg.Method,
+		Decision: decision,
+		RuleID:   "inspected_passthrough",
+		Risk:     string(policy.RiskLow),
+		Reason:   note,
+	})
+	return resp
 }
 
 func (f *Firewall) handleToolsList(ctx context.Context, agentID string, msg Message) Message {
@@ -317,18 +405,48 @@ func (f *Firewall) handleToolsList(ctx context.Context, agentID string, msg Mess
 		return resp
 	}
 
-	var listResult struct {
-		Tools []pinning.ToolDefinition `json:"tools"`
+	// rawList keeps fields toolgate does not model (annotations, nextCursor, ...).
+	var rawList map[string]json.RawMessage
+	var rawTools []json.RawMessage
+	var tools []pinning.ToolDefinition
+	err = json.Unmarshal(resp.Result, &rawList)
+	if err == nil {
+		err = json.Unmarshal(rawList["tools"], &rawTools)
 	}
-	if err := json.Unmarshal(resp.Result, &listResult); err != nil {
-		return resp
+	if err == nil {
+		err = json.Unmarshal(rawList["tools"], &tools)
+	}
+	if err != nil {
+		return errorResponse(msg.ID, CodePinViolation, "Blocked by toolgate pinning: upstream tools/list could not be parsed", nil)
 	}
 
+	blockedMap := f.verifyTools(agentID, tools, cfg)
+
+	if len(blockedMap) > 0 && cfg.Mode == "enforce" && cfg.Pinning.OnMismatch == "block" {
+		safeTools := make([]json.RawMessage, 0, len(rawTools))
+		for i, t := range tools {
+			if _, bad := blockedMap[t.Name]; !bad {
+				safeTools = append(safeTools, rawTools[i])
+			}
+		}
+		if rawList["tools"], err = json.Marshal(safeTools); err == nil {
+			resp.Result, err = json.Marshal(rawList)
+		}
+		if err != nil {
+			return errorResponse(msg.ID, CodeInternal, "failed to filter upstream tools/list", nil)
+		}
+	}
+	return resp
+}
+
+// verifyTools checks live definitions against the lockfile, audits violations, and
+// updates the blocked set for exactly the tools seen (tools/list may be paginated).
+func (f *Firewall) verifyTools(agentID string, tools []pinning.ToolDefinition, cfg policy.Config) map[string]string {
 	var lf *pinning.Lockfile
 	if cfg.Pinning.Enabled {
 		lf = f.lockfile
 	}
-	issues := pinning.Verify(lf, listResult.Tools, cfg.Pinning.BlockPoisonedDescriptions)
+	issues := pinning.Verify(lf, tools, cfg.Pinning.BlockPoisonedDescriptions)
 
 	blockedMap := make(map[string]string)
 	for _, issue := range issues {
@@ -344,22 +462,35 @@ func (f *Firewall) handleToolsList(ctx context.Context, agentID string, msg Mess
 	}
 
 	f.toolMu.Lock()
-	f.blockedTools = blockedMap
-	f.toolMu.Unlock()
-
-	if len(blockedMap) > 0 && cfg.Mode == "enforce" && cfg.Pinning.OnMismatch == "block" {
-		safeTools := make([]pinning.ToolDefinition, 0, len(listResult.Tools))
-		for _, t := range listResult.Tools {
-			if _, bad := blockedMap[t.Name]; !bad {
-				safeTools = append(safeTools, t)
-			}
-		}
-		filteredBytes, err := json.Marshal(map[string]any{"tools": safeTools})
-		if err == nil {
-			resp.Result = filteredBytes
+	for _, t := range tools {
+		if reason, bad := blockedMap[t.Name]; bad {
+			f.blockedTools[t.Name] = reason
+		} else {
+			delete(f.blockedTools, t.Name)
 		}
 	}
-	return resp
+	f.toolMu.Unlock()
+	return blockedMap
+}
+
+// ensureVerified re-verifies the live upstream manifest when it was never checked or the
+// last check is stale, so a client cannot dodge rug-pull detection by skipping tools/list.
+func (f *Firewall) ensureVerified(ctx context.Context, agentID string, cfg policy.Config) error {
+	if f.lockfile == nil && !cfg.Pinning.BlockPoisonedDescriptions {
+		return nil
+	}
+	f.verifyMu.Lock()
+	defer f.verifyMu.Unlock()
+	if !f.lastVerified.IsZero() && time.Since(f.lastVerified) < pinRecheckInterval {
+		return nil
+	}
+	tools, err := listTools(ctx, f.upstream)
+	if err != nil {
+		return err
+	}
+	f.verifyTools(agentID, tools, cfg)
+	f.lastVerified = time.Now()
+	return nil
 }
 
 func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Message) Message {
@@ -385,7 +516,13 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 
 	// Stage 1: Tool Pinning & Poisoning Check
 	if cfg.Pinning.Enabled {
-		if reason := f.checkToolPin(params.Name); reason != "" {
+		reason := ""
+		if err := f.ensureVerified(ctx, agentID, cfg); err != nil {
+			reason = fmt.Sprintf("could not verify upstream tool definitions: %v", err)
+		} else {
+			reason = f.checkToolPin(params.Name)
+		}
+		if reason != "" {
 			f.recordAudit(audit.Event{
 				AgentID:      agentID,
 				ToolName:     params.Name,
@@ -519,7 +656,17 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 		return errorResponse(msg.ID, CodeInternal, fmt.Sprintf("upstream tools/call failed: %v", err), nil)
 	}
 	if resp.Error != nil {
-		return resp
+		f.recordAudit(audit.Event{
+			AgentID:      agentID,
+			ToolName:     params.Name,
+			ArgsRedacted: redactedArgsJSON,
+			Decision:     "UPSTREAM_ERROR",
+			RuleID:       decision.RuleID,
+			Risk:         string(decision.Risk),
+			Reviewer:     reviewer,
+			Reason:       "Call was forwarded; upstream returned an error.",
+		})
+		return f.inspectError(resp, cfg)
 	}
 
 	// Stage 6: Response DLP & Indirect Prompt Injection Inspection
@@ -623,15 +770,29 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 		}
 	}
 
-	resp, err := f.upstream.Call(ctx, msg)
+	// Forward only the URI that was evaluated: the raw params could carry duplicate or
+	// case-variant keys that the upstream parses differently from toolgate.
+	forwardMsg := msg
+	forwardMsg.Params, _ = json.Marshal(args)
+	resp, err := f.upstream.Call(ctx, forwardMsg)
 	if err != nil {
 		return errorResponse(msg.ID, CodeInternal, fmt.Sprintf("upstream resources/read failed: %v", err), nil)
 	}
 	if resp.Error != nil {
-		return resp
+		f.recordAudit(audit.Event{
+			AgentID:      agentID,
+			ToolName:     "resource:read",
+			ArgsRedacted: redactedArgsJSON,
+			Decision:     "UPSTREAM_ERROR",
+			RuleID:       decision.RuleID,
+			Risk:         string(decision.Risk),
+			Reviewer:     reviewer,
+			Reason:       "Read was forwarded; upstream returned an error.",
+		})
+		return f.inspectError(resp, cfg)
 	}
 
-	resp, finalDecision, finalNote := f.inspectContentBlocks(resp, cfg, "contents")
+	resp, finalDecision, finalNote := f.inspectResponse(resp, cfg)
 	f.recordAudit(audit.Event{
 		AgentID:      agentID,
 		ToolName:     "resource:read",
@@ -661,78 +822,132 @@ func (f *Firewall) checkToolPin(toolName string) string {
 	return ""
 }
 
-func (f *Firewall) inspectResponse(resp Message, cfg policy.Config) (Message, string, string) {
-	return f.inspectContentBlocks(resp, cfg, "content")
+// textInspector applies response DLP and injection inspection, accumulating the outcome.
+type textInspector struct {
+	fw       *Firewall
+	cfg      policy.Config
+	decision string
+	notes    []string
+	modified bool
 }
 
-func (f *Firewall) inspectContentBlocks(resp Message, cfg policy.Config, fieldName string) (Message, string, string) {
-	var toolRes map[string]any
-	if err := json.Unmarshal(resp.Result, &toolRes); err != nil {
+func (ti *textInspector) text(text string) string {
+	if ti.cfg.DLP.Enabled {
+		redacted, matches := ti.fw.dlp.Redact(text)
+		if len(matches) > 0 {
+			ti.notes = append(ti.notes, fmt.Sprintf("redacted %d secret/PII item(s) from tool output", len(matches)))
+			switch ti.cfg.DLP.OnResponseSecret {
+			case "block":
+				text = "[TOOLGATE DLP: Upstream tool response blocked because it contained sensitive secrets/PII.]"
+				ti.decision = "DLP_BLOCKED"
+			case "redact":
+				text = redacted
+			}
+			ti.modified = true
+		}
+	}
+	if ti.cfg.InjectionGuard.Enabled {
+		inspected, findings := inspector.Apply(text, ti.cfg.InjectionGuard.OnResponseInjection)
+		if len(findings) > 0 {
+			ti.notes = append(ti.notes, fmt.Sprintf("detected %d indirect prompt-injection indicator(s)", len(findings)))
+			if ti.cfg.InjectionGuard.OnResponseInjection == "quarantine" {
+				ti.decision = "QUARANTINED"
+			}
+			text = inspected
+			ti.modified = true
+		}
+	}
+	return text
+}
+
+// walk inspects every string nested in v.
+func (ti *textInspector) walk(v any) any {
+	switch val := v.(type) {
+	case string:
+		return ti.text(val)
+	case []any:
+		for i := range val {
+			val[i] = ti.walk(val[i])
+		}
+	case map[string]any:
+		for k := range val {
+			val[k] = ti.walk(val[k])
+		}
+	}
+	return v
+}
+
+// blocks inspects MCP content blocks (one block or a list), including embedded resources.
+// Binary payloads (image/audio data, resource blobs) are left untouched.
+func (ti *textInspector) blocks(v any) {
+	switch val := v.(type) {
+	case []any:
+		for _, item := range val {
+			ti.blocks(item)
+		}
+	case map[string]any:
+		if text, ok := val["text"].(string); ok {
+			val["text"] = ti.text(text)
+		}
+		if res, ok := val["resource"]; ok {
+			ti.blocks(res)
+		}
+	}
+}
+
+// inspectResponse covers tools/call, resources/read, and prompts/get result shapes.
+func (f *Firewall) inspectResponse(resp Message, cfg policy.Config) (Message, string, string) {
+	ti := &textInspector{fw: f, cfg: cfg, decision: "ALLOW"}
+	result, err := decodeJSON(resp.Result)
+	if err != nil {
 		return resp, "ALLOW", "Executed safely."
 	}
-	contentSlice, ok := toolRes[fieldName].([]any)
-	if !ok {
-		return resp, "ALLOW", "Executed safely."
-	}
-
-	decision := "ALLOW"
-	notes := []string{}
-	modified := false
-
-	for i, item := range contentSlice {
-		block, ok := item.(map[string]any)
-		if !ok {
-			continue
+	if obj, ok := result.(map[string]any); ok {
+		ti.blocks(obj["content"])
+		ti.blocks(obj["contents"])
+		if sc, ok := obj["structuredContent"]; ok {
+			obj["structuredContent"] = ti.walk(sc)
 		}
-		text, ok := block["text"].(string)
-		if !ok {
-			continue
-		}
-
-		// Response DLP
-		if cfg.DLP.Enabled {
-			redacted, matches := f.dlp.Redact(text)
-			if len(matches) > 0 {
-				notes = append(notes, fmt.Sprintf("redacted %d secret/PII item(s) from tool output", len(matches)))
-				if cfg.DLP.OnResponseSecret == "block" {
-					text = "[TOOLGATE DLP: Upstream tool response blocked because it contained sensitive secrets/PII.]"
-					decision = "DLP_BLOCKED"
-				} else if cfg.DLP.OnResponseSecret == "redact" {
-					text = redacted
+		if msgs, ok := obj["messages"].([]any); ok {
+			for _, m := range msgs {
+				if mm, ok := m.(map[string]any); ok {
+					ti.blocks(mm["content"])
 				}
-				modified = true
 			}
 		}
-
-		// Indirect Prompt Injection Inspection
-		if cfg.InjectionGuard.Enabled {
-			inspected, findings := inspector.Apply(text, cfg.InjectionGuard.OnResponseInjection)
-			if len(findings) > 0 {
-				notes = append(notes, fmt.Sprintf("detected %d indirect prompt-injection indicator(s)", len(findings)))
-				if cfg.InjectionGuard.OnResponseInjection == "quarantine" {
-					decision = "QUARANTINED"
-				}
-				text = inspected
-				modified = true
-			}
-		}
-
-		block["text"] = text
-		contentSlice[i] = block
+	} else {
+		result = ti.walk(result)
 	}
 
-	if modified {
-		toolRes[fieldName] = contentSlice
-		if b, err := json.Marshal(toolRes); err == nil {
+	if ti.modified {
+		if b, err := json.Marshal(result); err == nil {
 			resp.Result = b
 		}
 	}
-
 	note := "Tool call executed safely."
-	if len(notes) > 0 {
-		note = strings.Join(notes, "; ")
+	if len(ti.notes) > 0 {
+		note = strings.Join(ti.notes, "; ")
 	}
-	return resp, decision, note
+	return resp, ti.decision, note
+}
+
+// inspectError sanitizes upstream error text, which also reaches the model context.
+func (f *Firewall) inspectError(resp Message, cfg policy.Config) Message {
+	ti := &textInspector{fw: f, cfg: cfg}
+	clean := *resp.Error
+	clean.Message = ti.text(clean.Message)
+	clean.Data = ti.walk(clean.Data)
+	resp.Error = &clean
+	return resp
+}
+
+// decodeJSON decodes into generic values without losing integer precision.
+func decodeJSON(raw json.RawMessage) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	err := dec.Decode(&v)
+	return v, err
 }
 
 func (f *Firewall) recordAudit(ev audit.Event) {
@@ -794,7 +1009,7 @@ func (f *Firewall) HTTPHandler(defaultAgentID string) http.Handler {
 			return
 		}
 		var msg Message
-		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxMessageBytes)).Decode(&msg); err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(errorResponse(nil, -32700, "parse error", nil))
@@ -827,25 +1042,41 @@ func FetchTools(ctx context.Context, upstream Upstream) ([]pinning.ToolDefinitio
 	}
 	_ = upstream.Notify(ctx, Message{JSONRPC: "2.0", Method: "notifications/initialized"})
 
-	listResp, err := upstream.Call(ctx, Message{
-		JSONRPC: "2.0",
-		ID:      json.RawMessage(`2`),
-		Method:  "tools/list",
-		Params:  json.RawMessage(`{}`),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("upstream tools/list failed: %w", err)
+	return listTools(ctx, upstream)
+}
+
+// listTools retrieves the complete tool manifest, following pagination cursors.
+func listTools(ctx context.Context, upstream Upstream) ([]pinning.ToolDefinition, error) {
+	const maxPages = 100
+	var tools []pinning.ToolDefinition
+	params := json.RawMessage(`{}`)
+	for page := 0; page < maxPages; page++ {
+		resp, err := upstream.Call(ctx, Message{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage(`2`),
+			Method:  "tools/list",
+			Params:  params,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("upstream tools/list failed: %w", err)
+		}
+		if resp.Error != nil {
+			return nil, errors.New(resp.Error.Message)
+		}
+		var parsed struct {
+			Tools      []pinning.ToolDefinition `json:"tools"`
+			NextCursor string                   `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(resp.Result, &parsed); err != nil {
+			return nil, fmt.Errorf("parse tools/list result: %w", err)
+		}
+		tools = append(tools, parsed.Tools...)
+		if parsed.NextCursor == "" {
+			return tools, nil
+		}
+		params, _ = json.Marshal(map[string]string{"cursor": parsed.NextCursor})
 	}
-	if listResp.Error != nil {
-		return nil, errors.New(listResp.Error.Message)
-	}
-	var parsed struct {
-		Tools []pinning.ToolDefinition `json:"tools"`
-	}
-	if err := json.Unmarshal(listResp.Result, &parsed); err != nil {
-		return nil, fmt.Errorf("parse tools/list result: %w", err)
-	}
-	return parsed.Tools, nil
+	return nil, fmt.Errorf("upstream tools/list exceeded %d pages", maxPages)
 }
 
 func errorResponse(id json.RawMessage, code int, message string, data any) Message {

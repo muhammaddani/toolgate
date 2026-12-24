@@ -23,10 +23,21 @@
 | **T5** | **Runaway Agent / Cost & Resource DoS** | Agent loops indefinitely invoking expensive or rate-limited tools. | **Per-Agent & Per-Tool Sliding-Window Rate Limiter** (`internal/ratelimit`) with configurable burst/window limits. | Excess calls rejected immediately with JSON-RPC `-32029`. |
 | **T6** | **Audit Log Tampering** | Attacker modifies or deletes rows in the local SQLite audit database to hide unauthorized tool usage. | **SHA-256 Hash-Chained Audit Log** (`internal/audit`) linking `prev_hash -> event_hash` across monotonic sequence numbers, verified via `toolgate audit verify`. | Tampering, deletion, or reordering immediately breaks chain verification. |
 | **T7** | **Approval Fatigue / Stale Approvals** | Pending approval sits open indefinitely and executes unexpectedly hours later. | **Bounded Approval TTL** (`internal/hitl`) enforced with Go `context.WithTimeout`; expired approvals automatically fail closed as `EXPIRED`. | Expired approvals never execute. |
+| **T8** | **Pipeline Bypass** | Agent sends an ID-less `tools/call`, an unknown method, or duplicate/case-variant keys so the upstream runs something the policy never evaluated. | Method allowlist; only `notifications/*` may omit an ID; forwarded params are rebuilt from the evaluated values. | **Fail-closed:** rejected and audited. |
+| **T9** | **Self-Approval & Browser Attacks** | Agent approves its own call, or a website drives the local dashboard through cross-origin requests or DNS rebinding. | Separate operator and agent tokens, mandatory beyond loopback; cross-origin and foreign-`Host` rejection; Telegram decisions only from the configured chat. | **Fail-closed:** refuses startup or returns 401/403. |
 
 ---
 
-## 3. Out of Scope (v0.1)
+## 3. Known Limitations
+
+- On loopback without `--api-token`, any local process, including the agent, can approve calls. toolgate prints a warning.
+- Live tool definitions are re-verified at most once a minute, so a mutation can go unnoticed for up to that long unless the client calls `tools/list`.
+- Pins cover a tool's name, description, and input schema, not its annotations, title, or output schema.
+- `X-Agent-ID` is self-reported. Rate limits separate cooperating agents; they do not stop a client that changes its ID.
+- Binary content (images, audio, resource blobs) is not inspected.
+- Anyone in the configured Telegram chat can approve calls.
+
+## 4. Out of Scope
 
 - OS-level process sandboxing (containers/seccomp/AppArmor) of the upstream MCP server process itself — `toolgate` should be layered with container isolation in production.
 - Cryptographic mTLS identity between remote enterprise nodes (planned for future distributed relay mode).

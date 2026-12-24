@@ -63,7 +63,7 @@ rules:
   - id: allow-sql-select
     tool: "db_query"
     match_args:
-      sql: '(?i)^\s*SELECT\b'
+      sql: '(?i)^\s*SELECT\b[^;]*;?\s*$' # single statement only
     action: allow
     risk: low
     reason: "Read-only SELECT queries are permitted."
