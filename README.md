@@ -169,3 +169,7 @@ Pairs with [`redprobe`](https://github.com/muhammaddani/redprobe) (**Pre-Deploy 
 ## License
 
 MIT © [Muhammad Dani Noar](https://github.com/muhammaddani)
+
+## Privacy
+
+See [PRIVACY.md](PRIVACY.md) for the privacy policy. toolgate runs on operator controlled infrastructure and contains no maintainer telemetry.
