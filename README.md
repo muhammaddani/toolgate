@@ -6,6 +6,7 @@
 [![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Zero CGO](https://img.shields.io/badge/Build-Single%20Static%20Binary-22c55e)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![M8ven Score](https://m8ven.ai/badge/mcp/muhammaddani-toolgate-kg643c?v=680855df0ee0ae160b46fe4c88410316)](https://m8ven.ai/mcp/muhammaddani-toolgate-kg643c?s=readme)
 
 ---
 
