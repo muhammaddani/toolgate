@@ -6,7 +6,7 @@ COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/toolgate ./cmd/toolgate \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/vulnerable-mcp-server ./examples/vulnerable-mcp-server
 
-FROM alpine:3.21
+FROM alpine:3.25
 RUN adduser -D -u 10001 toolgate
 WORKDIR /app
 COPY --from=builder /out/toolgate /usr/local/bin/toolgate
