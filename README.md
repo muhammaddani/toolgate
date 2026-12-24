@@ -121,8 +121,11 @@ Try pinning a compromised server with `-rug-pull` — `toolgate` refuses immedia
   --policy examples/policies/default.yaml \
   --listen 127.0.0.1:8787 \
   --api-token "$TOOLGATE_API_TOKEN" \
+  --mcp-token "$TOOLGATE_MCP_TOKEN" \
   -- ./vulnerable-mcp-server
 ```
+
+The operator token (`--api-token`) approves calls; the agent token (`--mcp-token`) only reaches `/mcp`. They must differ, so an agent cannot approve its own calls. Both are required when listening beyond loopback, and `toolgate` refuses to start without them. For real use, set them only through the environment variables and omit the flags, since command lines are visible to other local processes.
 
 **Multi-server aggregation mode** (routes `workspace__*` and `analytics__*` + protects `resources/read` — see [examples/policies/multi-server.yaml](examples/policies/multi-server.yaml)):
 
@@ -169,6 +172,10 @@ Pairs with [`redprobe`](https://github.com/muhammaddani/redprobe) (**Pre-Deploy 
 ## License
 
 MIT © [Muhammad Dani Noar](https://github.com/muhammaddani)
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for reporting vulnerabilities and for how each credential is used.
 
 ## Privacy
 

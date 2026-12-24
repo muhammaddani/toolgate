@@ -12,7 +12,10 @@ WORKDIR /app
 COPY --from=builder /out/toolgate /usr/local/bin/toolgate
 COPY --from=builder /out/vulnerable-mcp-server /usr/local/bin/vulnerable-mcp-server
 COPY examples/policies/default.yaml /app/toolgate.yaml
+# Pin the bundled demo server and let the unprivileged user write the audit database.
+RUN toolgate pin --lock /app/toolgate.lock.json -- vulnerable-mcp-server && chown -R toolgate /app
 USER toolgate
 EXPOSE 8787
+# Listens on all interfaces, so TOOLGATE_API_TOKEN and TOOLGATE_MCP_TOKEN must be set at run time.
 ENTRYPOINT ["toolgate"]
 CMD ["serve", "--policy", "/app/toolgate.yaml", "--listen", "0.0.0.0:8787", "--", "/usr/local/bin/vulnerable-mcp-server"]

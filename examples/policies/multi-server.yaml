@@ -77,6 +77,6 @@ rules:
   - id: allow-analytics-select
     tool: "analytics__db_query"
     match_args:
-      sql: '(?i)^\s*SELECT\b'
+      sql: '(?i)^\s*SELECT\b[^;]*;?\s*$' # single statement only
     action: allow
     risk: low

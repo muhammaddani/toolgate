@@ -73,3 +73,14 @@ func TestTelegramBridgeSendsCardAndResolvesCallback(t *testing.T) {
 		t.Fatalf("expected sendMessage and answerCallbackQuery calls, got %v", sentMethods)
 	}
 }
+
+func TestTelegramAcceptsOnlyConfiguredChat(t *testing.T) {
+	byID := NewTelegramBridge("t", "-100123", NewManager(""))
+	if !byID.isApprovalChat(telegramChat{ID: -100123}) || byID.isApprovalChat(telegramChat{ID: 999}) || byID.isApprovalChat(telegramChat{}) {
+		t.Fatal("numeric chat ID check is wrong")
+	}
+	byName := NewTelegramBridge("t", "@ops", NewManager(""))
+	if !byName.isApprovalChat(telegramChat{ID: 1, Username: "Ops"}) || byName.isApprovalChat(telegramChat{ID: 1, Username: "x"}) {
+		t.Fatal("username chat check is wrong")
+	}
+}

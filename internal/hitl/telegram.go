@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -107,6 +108,9 @@ func (t *TelegramBridge) pollCallbacks(ctx context.Context) {
 					From struct {
 						Username string `json:"username"`
 					} `json:"from"`
+					Message struct {
+						Chat telegramChat `json:"chat"`
+					} `json:"message"`
 				} `json:"callback_query"`
 			} `json:"result"`
 		}
@@ -117,12 +121,25 @@ func (t *TelegramBridge) pollCallbacks(ctx context.Context) {
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
 			}
-			if u.CallbackQuery == nil {
+			if u.CallbackQuery == nil || !t.isApprovalChat(u.CallbackQuery.Message.Chat) {
 				continue
 			}
 			t.handleCallbackData(ctx, u.CallbackQuery.ID, u.CallbackQuery.Data, u.CallbackQuery.From.Username)
 		}
 	}
+}
+
+type telegramChat struct {
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
+}
+
+// isApprovalChat accepts decisions only from the chat the operator configured.
+func (t *TelegramBridge) isApprovalChat(c telegramChat) bool {
+	if name, ok := strings.CutPrefix(t.chatID, "@"); ok {
+		return name != "" && strings.EqualFold(name, c.Username)
+	}
+	return c.ID != 0 && strconv.FormatInt(c.ID, 10) == t.chatID
 }
 
 func (t *TelegramBridge) handleCallbackData(ctx context.Context, callbackID, data, username string) {
