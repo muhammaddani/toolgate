@@ -3,6 +3,7 @@ package introspect_test
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,8 +61,12 @@ func TestEveryToolIsReadOnly(t *testing.T) {
 		t.Fatalf("got %d tools, want 4", len(res.Tools))
 	}
 	for _, tool := range res.Tools {
-		if tool.Description == "" || tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
-			t.Errorf("%s must have a description and a read-only hint", tool.Name)
+		b, _ := json.Marshal(tool.Annotations)
+		var hints map[string]bool
+		_ = json.Unmarshal(b, &hints)
+		want := map[string]bool{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+		if tool.Description == "" || !maps.Equal(hints, want) {
+			t.Errorf("%s: want a description and hints %v, got %v", tool.Name, want, hints)
 		}
 	}
 }

@@ -34,8 +34,13 @@ func NewServer(engine *policy.Engine, auditPath, version string) *mcp.Server {
 	s := &server{engine: engine, auditPath: auditPath}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "toolgate", Version: version}, nil)
 
-	closedWorld := false
-	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &closedWorld}
+	// All hints are explicit: the MCP defaults for destructive and open-world are true.
+	readOnly := &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: new(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   new(false),
+	}
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "policy_test",
