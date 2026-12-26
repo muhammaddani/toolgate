@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## v0.4.0
+
+This release closes a gap where tools could run without an audit record.
+
+### Action required
+
+- **Expect calls to stop when the audit log cannot be written**, for example when the disk is full. If you prefer availability over a complete log, set `fail_closed: false`. This also lets toolgate start without its pinning lockfile.
+- **Update anything that counts audit events.** Each forwarded call now adds a `FORWARDED` event before its outcome.
 
 ### Security fixes
 
@@ -10,6 +17,8 @@
 ### Changed
 
 - Every forwarded `tools/call` and `resources/read` adds a `FORWARDED` audit event before it runs, followed by its outcome. A lost upstream connection is recorded as `UPSTREAM_ERROR`.
+- `toolgate mcp` now sets all four MCP tool hints explicitly.
+- The container image is based on Alpine 3.25.
 
 ## v0.3.0
 
