@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,7 +26,7 @@ type Event struct {
 	AgentID      string `json:"agent_id"`
 	ToolName     string `json:"tool_name"`
 	ArgsRedacted string `json:"args_redacted"`
-	Decision     string `json:"decision"` // ALLOW | DENY | REQUIRE_APPROVAL | APPROVED | DENIED | EXPIRED | QUARANTINED | PIN_VIOLATION | RATE_LIMITED | DLP_BLOCKED
+	Decision     string `json:"decision"` // FORWARDED | ALLOW | DENY | REQUIRE_APPROVAL | APPROVED | DENIED | EXPIRED | QUARANTINED | PIN_VIOLATION | RATE_LIMITED | DLP_BLOCKED | UPSTREAM_ERROR
 	RuleID       string `json:"rule_id"`
 	Risk         string `json:"risk"`
 	Reviewer     string `json:"reviewer,omitempty"`
@@ -50,7 +51,13 @@ type Store struct {
 
 // Open initializes or opens a SQLite audit log database at dsn (file path or ":memory:").
 func Open(dsn string) (*Store, error) {
-	db, err := sql.Open("sqlite", dsn)
+	// Another process may be reading or writing the same file. Wait for it instead of failing,
+	// and take the write lock before reading the last hash so the chain cannot fork.
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("sqlite", dsn+sep+"_pragma=busy_timeout(5000)&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite audit db %q: %w", dsn, err)
 	}
@@ -109,9 +116,15 @@ func (s *Store) Record(ev Event) (Event, error) {
 		ev.ArgsRedacted = "{}"
 	}
 
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Event{}, fmt.Errorf("begin audit write: %w", err)
+	}
+	defer tx.Rollback() // no-op after Commit
+
 	var prevHash string
 	var nextSeq int64
-	row := s.db.QueryRow(`SELECT seq, event_hash FROM audit_events ORDER BY seq DESC LIMIT 1`)
+	row := tx.QueryRow(`SELECT seq, event_hash FROM audit_events ORDER BY seq DESC LIMIT 1`)
 	switch err := row.Scan(&nextSeq, &prevHash); err {
 	case sql.ErrNoRows:
 		nextSeq = 1
@@ -126,7 +139,7 @@ func (s *Store) Record(ev Event) (Event, error) {
 	ev.PrevHash = prevHash
 	ev.EventHash = computeHash(ev)
 
-	_, err := s.db.Exec(
+	_, err = tx.Exec(
 		`INSERT INTO audit_events
 		 (seq, timestamp, agent_id, tool_name, args_redacted, decision, rule_id, risk, reviewer, reason, prev_hash, event_hash)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -145,6 +158,9 @@ func (s *Store) Record(ev Event) (Event, error) {
 	)
 	if err != nil {
 		return Event{}, fmt.Errorf("insert audit event: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Event{}, fmt.Errorf("commit audit event: %w", err)
 	}
 	return ev, nil
 }

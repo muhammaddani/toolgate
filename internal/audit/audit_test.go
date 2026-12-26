@@ -3,6 +3,7 @@ package audit
 import (
 	"database/sql"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -66,5 +67,42 @@ func TestOpenReadOnlyRejectsWrites(t *testing.T) {
 	defer ro.Close()
 	if _, err := ro.Record(Event{ToolName: "x"}); err == nil {
 		t.Fatal("write succeeded through a read-only store")
+	}
+}
+
+// Two toolgate processes can share one audit file. Neither may lose an event or fork the chain.
+func TestConcurrentStoresShareOneChain(t *testing.T) {
+	const perStore = 40
+	path := filepath.Join(t.TempDir(), "audit.db")
+	errs := make(chan error, 2*perStore)
+	var stores []*Store
+	for range 2 {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		stores = append(stores, s)
+	}
+
+	var wg sync.WaitGroup
+	for _, s := range stores {
+		wg.Go(func() {
+			for range perStore {
+				_, err := s.Record(Event{AgentID: "a", ToolName: "t", Decision: "ALLOW"})
+				errs <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("lost an audit event: %v", err)
+		}
+	}
+	res, err := stores[0].VerifyChain()
+	if err != nil || !res.Valid || res.TotalEvents != 2*perStore {
+		t.Fatalf("expected %d chained events, got %+v err=%v", 2*perStore, res, err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 // Security-specific JSON-RPC 2.0 error codes.
 const (
 	CodePinViolation = -32010
+	CodeAuditFailed  = -32011
 	CodePolicyDenied = -32020
 	CodeDLPBlocked   = -32021
 	CodeHITLDenied   = -32022
@@ -331,7 +333,7 @@ func (f *Firewall) Handle(ctx context.Context, agentID string, msg Message) (Mes
 }
 
 func (f *Firewall) recordMethodDenied(agentID, method, reason string) {
-	f.recordAudit(audit.Event{
+	_ = f.recordAudit(audit.Event{
 		AgentID:  agentID,
 		ToolName: "method:" + method,
 		Decision: "DENY",
@@ -353,6 +355,7 @@ func (f *Firewall) passthrough(ctx context.Context, msg Message) Message {
 // applying request DLP and response DLP + injection inspection.
 func (f *Firewall) handleInspectedPassthrough(ctx context.Context, agentID string, msg Message) Message {
 	cfg := f.engine.Config()
+	trail := auditTrail{fw: f}
 	if cfg.DLP.Enabled && len(msg.Params) > 0 {
 		params, err := decodeJSON(msg.Params)
 		if err != nil {
@@ -361,7 +364,7 @@ func (f *Firewall) handleInspectedPassthrough(ctx context.Context, agentID strin
 		redacted, matches := f.dlp.ScanAndRedactValue(params)
 		if len(matches) > 0 && cfg.DLP.OnRequestSecret != "alert" {
 			b, _ := json.Marshal(redacted)
-			f.recordAudit(audit.Event{
+			trail.record(audit.Event{
 				AgentID:      agentID,
 				ToolName:     "method:" + msg.Method,
 				ArgsRedacted: string(b),
@@ -380,7 +383,7 @@ func (f *Firewall) handleInspectedPassthrough(ctx context.Context, agentID strin
 		return f.inspectError(resp, cfg)
 	}
 	resp, decision, note := f.inspectResponse(resp, cfg)
-	f.recordAudit(audit.Event{
+	trail.record(audit.Event{
 		AgentID:  agentID,
 		ToolName: "method:" + msg.Method,
 		Decision: decision,
@@ -388,6 +391,9 @@ func (f *Firewall) handleInspectedPassthrough(ctx context.Context, agentID strin
 		Risk:     string(policy.RiskLow),
 		Reason:   note,
 	})
+	if trail.mustBlock(cfg) {
+		return auditFailedResponse(msg.ID, true)
+	}
 	return resp
 }
 
@@ -451,7 +457,7 @@ func (f *Firewall) verifyTools(agentID string, tools []pinning.ToolDefinition, c
 	blockedMap := make(map[string]string)
 	for _, issue := range issues {
 		blockedMap[issue.ToolName] = issue.Detail
-		f.recordAudit(audit.Event{
+		_ = f.recordAudit(audit.Event{
 			AgentID:  agentID,
 			ToolName: issue.ToolName,
 			Decision: "PIN_VIOLATION",
@@ -507,6 +513,7 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 
 	cfg := f.engine.Config()
 	enforce := cfg.Mode == "enforce"
+	trail := auditTrail{fw: f}
 
 	// Redact arguments early for safe audit logging
 	redactedVal, dlpMatches := f.dlp.ScanAndRedactValue(params.Arguments)
@@ -523,7 +530,7 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 			reason = f.checkToolPin(params.Name)
 		}
 		if reason != "" {
-			f.recordAudit(audit.Event{
+			trail.record(audit.Event{
 				AgentID:      agentID,
 				ToolName:     params.Name,
 				ArgsRedacted: redactedArgsJSON,
@@ -541,7 +548,7 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 	// Stage 2: Sliding-Window Rate Limit
 	if allowed, _ := f.limiter.Allow(agentID, params.Name); !allowed {
 		reason := fmt.Sprintf("rate limit exceeded for tool %q", params.Name)
-		f.recordAudit(audit.Event{
+		trail.record(audit.Event{
 			AgentID:      agentID,
 			ToolName:     params.Name,
 			ArgsRedacted: redactedArgsJSON,
@@ -564,7 +571,7 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 		}
 		reason := fmt.Sprintf("sensitive secret/PII detected in tool arguments (%s)", strings.Join(types, ", "))
 		if cfg.DLP.OnRequestSecret == "block" {
-			f.recordAudit(audit.Event{
+			trail.record(audit.Event{
 				AgentID:      agentID,
 				ToolName:     params.Name,
 				ArgsRedacted: redactedArgsJSON,
@@ -586,7 +593,7 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 	reviewer := ""
 	switch decision.Action {
 	case policy.ActionDeny:
-		f.recordAudit(audit.Event{
+		trail.record(audit.Event{
 			AgentID:      agentID,
 			ToolName:     params.Name,
 			ArgsRedacted: redactedArgsJSON,
@@ -603,7 +610,7 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 		}
 
 	case policy.ActionRequireApproval:
-		f.recordAudit(audit.Event{
+		trail.record(audit.Event{
 			AgentID:      agentID,
 			ToolName:     params.Name,
 			ArgsRedacted: redactedArgsJSON,
@@ -613,6 +620,9 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 			Reason:       decision.Reason,
 		})
 		if enforce {
+			if trail.mustBlock(cfg) {
+				return auditFailedResponse(msg.ID, false)
+			}
 			if f.hitl == nil {
 				return errorResponse(msg.ID, CodeHITLDenied, "Blocked by toolgate: HITL manager unavailable (fail-closed)", nil)
 			}
@@ -626,7 +636,7 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 			}, decision.ApprovalTTL)
 
 			reviewer = res.Reviewer
-			f.recordAudit(audit.Event{
+			trail.record(audit.Event{
 				AgentID:      agentID,
 				ToolName:     params.Name,
 				ArgsRedacted: redactedArgsJSON,
@@ -651,12 +661,39 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 	forwardMsg.Params = forwardParams
 
 	// Stage 5: Execute upstream MCP tool
+	// Recorded before the upstream runs, so nothing executes without an audit entry.
+	trail.record(audit.Event{
+		AgentID:      agentID,
+		ToolName:     params.Name,
+		ArgsRedacted: redactedArgsJSON,
+		Decision:     "FORWARDED",
+		RuleID:       decision.RuleID,
+		Risk:         string(decision.Risk),
+		Reviewer:     reviewer,
+		Reason:       "Sent to upstream; the outcome is recorded separately.",
+	})
+	if trail.mustBlock(cfg) {
+		return auditFailedResponse(msg.ID, false)
+	}
 	resp, err := f.upstream.Call(ctx, forwardMsg)
 	if err != nil {
+		trail.record(audit.Event{
+			AgentID:      agentID,
+			ToolName:     params.Name,
+			ArgsRedacted: redactedArgsJSON,
+			Decision:     "UPSTREAM_ERROR",
+			RuleID:       decision.RuleID,
+			Risk:         string(decision.Risk),
+			Reviewer:     reviewer,
+			Reason:       "No response from upstream; the request may have been executed.",
+		})
+		if trail.mustBlock(cfg) {
+			return auditFailedResponse(msg.ID, true)
+		}
 		return errorResponse(msg.ID, CodeInternal, fmt.Sprintf("upstream tools/call failed: %v", err), nil)
 	}
 	if resp.Error != nil {
-		f.recordAudit(audit.Event{
+		trail.record(audit.Event{
 			AgentID:      agentID,
 			ToolName:     params.Name,
 			ArgsRedacted: redactedArgsJSON,
@@ -666,12 +703,15 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 			Reviewer:     reviewer,
 			Reason:       "Call was forwarded; upstream returned an error.",
 		})
+		if trail.mustBlock(cfg) {
+			return auditFailedResponse(msg.ID, true)
+		}
 		return f.inspectError(resp, cfg)
 	}
 
 	// Stage 6: Response DLP & Indirect Prompt Injection Inspection
 	resp, finalDecision, finalNote := f.inspectResponse(resp, cfg)
-	f.recordAudit(audit.Event{
+	trail.record(audit.Event{
 		AgentID:      agentID,
 		ToolName:     params.Name,
 		ArgsRedacted: redactedArgsJSON,
@@ -681,6 +721,9 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 		Reviewer:     reviewer,
 		Reason:       finalNote,
 	})
+	if trail.mustBlock(cfg) {
+		return auditFailedResponse(msg.ID, true)
+	}
 	return resp
 }
 
@@ -694,6 +737,7 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 
 	cfg := f.engine.Config()
 	enforce := cfg.Mode == "enforce"
+	trail := auditTrail{fw: f}
 	args := map[string]any{"uri": params.URI}
 	redactedVal, _ := f.dlp.ScanAndRedactValue(args)
 	redactedBytes, _ := json.Marshal(redactedVal)
@@ -701,7 +745,7 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 
 	if allowed, _ := f.limiter.Allow(agentID, "resource:read"); !allowed {
 		reason := "rate limit exceeded for resources/read"
-		f.recordAudit(audit.Event{
+		trail.record(audit.Event{
 			AgentID:      agentID,
 			ToolName:     "resource:read",
 			ArgsRedacted: redactedArgsJSON,
@@ -719,7 +763,7 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 	reviewer := ""
 	switch decision.Action {
 	case policy.ActionDeny:
-		f.recordAudit(audit.Event{
+		trail.record(audit.Event{
 			AgentID:      agentID,
 			ToolName:     "resource:read",
 			ArgsRedacted: redactedArgsJSON,
@@ -732,7 +776,7 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 			return errorResponse(msg.ID, CodePolicyDenied, "Blocked by toolgate resource policy: "+decision.Reason, nil)
 		}
 	case policy.ActionRequireApproval:
-		f.recordAudit(audit.Event{
+		trail.record(audit.Event{
 			AgentID:      agentID,
 			ToolName:     "resource:read",
 			ArgsRedacted: redactedArgsJSON,
@@ -742,6 +786,9 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 			Reason:       decision.Reason,
 		})
 		if enforce {
+			if trail.mustBlock(cfg) {
+				return auditFailedResponse(msg.ID, false)
+			}
 			if f.hitl == nil {
 				return errorResponse(msg.ID, CodeHITLDenied, "Blocked by toolgate: HITL manager unavailable", nil)
 			}
@@ -754,7 +801,7 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 				Reason:       decision.Reason,
 			}, decision.ApprovalTTL)
 			reviewer = res.Reviewer
-			f.recordAudit(audit.Event{
+			trail.record(audit.Event{
 				AgentID:      agentID,
 				ToolName:     "resource:read",
 				ArgsRedacted: redactedArgsJSON,
@@ -774,12 +821,39 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 	// case-variant keys that the upstream parses differently from toolgate.
 	forwardMsg := msg
 	forwardMsg.Params, _ = json.Marshal(args)
+	// Recorded before the upstream runs, so nothing executes without an audit entry.
+	trail.record(audit.Event{
+		AgentID:      agentID,
+		ToolName:     "resource:read",
+		ArgsRedacted: redactedArgsJSON,
+		Decision:     "FORWARDED",
+		RuleID:       decision.RuleID,
+		Risk:         string(decision.Risk),
+		Reviewer:     reviewer,
+		Reason:       "Sent to upstream; the outcome is recorded separately.",
+	})
+	if trail.mustBlock(cfg) {
+		return auditFailedResponse(msg.ID, false)
+	}
 	resp, err := f.upstream.Call(ctx, forwardMsg)
 	if err != nil {
+		trail.record(audit.Event{
+			AgentID:      agentID,
+			ToolName:     "resource:read",
+			ArgsRedacted: redactedArgsJSON,
+			Decision:     "UPSTREAM_ERROR",
+			RuleID:       decision.RuleID,
+			Risk:         string(decision.Risk),
+			Reviewer:     reviewer,
+			Reason:       "No response from upstream; the request may have been executed.",
+		})
+		if trail.mustBlock(cfg) {
+			return auditFailedResponse(msg.ID, true)
+		}
 		return errorResponse(msg.ID, CodeInternal, fmt.Sprintf("upstream resources/read failed: %v", err), nil)
 	}
 	if resp.Error != nil {
-		f.recordAudit(audit.Event{
+		trail.record(audit.Event{
 			AgentID:      agentID,
 			ToolName:     "resource:read",
 			ArgsRedacted: redactedArgsJSON,
@@ -789,11 +863,14 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 			Reviewer:     reviewer,
 			Reason:       "Read was forwarded; upstream returned an error.",
 		})
+		if trail.mustBlock(cfg) {
+			return auditFailedResponse(msg.ID, true)
+		}
 		return f.inspectError(resp, cfg)
 	}
 
 	resp, finalDecision, finalNote := f.inspectResponse(resp, cfg)
-	f.recordAudit(audit.Event{
+	trail.record(audit.Event{
 		AgentID:      agentID,
 		ToolName:     "resource:read",
 		ArgsRedacted: redactedArgsJSON,
@@ -803,6 +880,9 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 		Reviewer:     reviewer,
 		Reason:       finalNote,
 	})
+	if trail.mustBlock(cfg) {
+		return auditFailedResponse(msg.ID, true)
+	}
 	return resp
 }
 
@@ -950,11 +1030,42 @@ func decodeJSON(raw json.RawMessage) (any, error) {
 	return v, err
 }
 
-func (f *Firewall) recordAudit(ev audit.Event) {
+func (f *Firewall) recordAudit(ev audit.Event) error {
 	if f.audit == nil {
-		return
+		return nil
 	}
-	_, _ = f.audit.Record(ev)
+	if _, err := f.audit.Record(ev); err != nil {
+		fmt.Fprintf(os.Stderr, "toolgate: could not write %s for %q to the audit log: %v\n", ev.Decision, ev.ToolName, err)
+		return err
+	}
+	return nil
+}
+
+// auditTrail records the events of one request and remembers whether any of them was lost.
+type auditTrail struct {
+	fw     *Firewall
+	failed bool
+}
+
+func (t *auditTrail) record(ev audit.Event) {
+	if err := t.fw.recordAudit(ev); err != nil {
+		t.failed = true
+	}
+}
+
+// mustBlock reports whether a lost event has to stop the request. Audit-only mode never blocks.
+func (t *auditTrail) mustBlock(cfg policy.Config) bool {
+	return t.failed && cfg.Mode == "enforce" && cfg.FailClosed
+}
+
+// auditFailedResponse tells the client whether the request already reached the upstream, so that
+// it does not blindly repeat a call with side effects.
+func auditFailedResponse(id json.RawMessage, forwarded bool) Message {
+	text := "Blocked by toolgate: the audit log could not be written, so the request was not sent to the upstream server"
+	if forwarded {
+		text = "Response withheld by toolgate: the request was sent to the upstream server, but its outcome could not be written to the audit log. Check the result before retrying"
+	}
+	return errorResponse(id, CodeAuditFailed, text, map[string]any{"forwarded": forwarded})
 }
 
 // ServeStdio reads newline-delimited JSON-RPC messages from in and writes responses to out.

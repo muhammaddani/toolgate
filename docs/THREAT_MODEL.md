@@ -25,6 +25,7 @@
 | **T7** | **Approval Fatigue / Stale Approvals** | Pending approval sits open indefinitely and executes unexpectedly hours later. | **Bounded Approval TTL** (`internal/hitl`) enforced with Go `context.WithTimeout`; expired approvals automatically fail closed as `EXPIRED`. | Expired approvals never execute. |
 | **T8** | **Pipeline Bypass** | Agent sends an ID-less `tools/call`, an unknown method, or duplicate/case-variant keys so the upstream runs something the policy never evaluated. | Method allowlist; only `notifications/*` may omit an ID; forwarded params are rebuilt from the evaluated values. | **Fail-closed:** rejected and audited. |
 | **T9** | **Self-Approval & Browser Attacks** | Agent approves its own call, or a website drives the local dashboard through cross-origin requests or DNS rebinding. | Separate operator and agent tokens, mandatory beyond loopback; cross-origin and foreign-`Host` rejection; Telegram decisions only from the configured chat. | **Fail-closed:** refuses startup or returns 401/403. |
+| **T10** | **Unaudited Execution** | The audit database is locked, full, or unavailable, so calls would run without a trace. | A `FORWARDED` event is written before the upstream is contacted, and the outcome afterwards. | **Fail-closed** in `enforce` mode: the request is refused, or its response withheld if it already ran, with JSON-RPC `-32011`. `fail_closed: false` turns this off. |
 
 ---
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Security fixes
+
+- `tools/call` and `resources/read` ran even when the audit log could not be written. They are now refused with error `-32011`. If the request already ran and only its outcome could not be recorded, the response is withheld and the error data says `"forwarded": true`. This applies in `enforce` mode unless `fail_closed: false` is set.
+- Audit events could be lost while another process was using the same audit file.
+
+### Changed
+
+- Every forwarded `tools/call` and `resources/read` adds a `FORWARDED` audit event before it runs, followed by its outcome. A lost upstream connection is recorded as `UPSTREAM_ERROR`.
+
 ## v0.3.0
 
 This is a security release. Upgrade if you run v0.2.0 or earlier.
