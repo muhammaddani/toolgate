@@ -13,7 +13,7 @@ import (
 )
 
 // Version is the toolgate release, also sent as its identity to MCP peers.
-const Version = "0.5.0"
+const Version = "0.6.0"
 
 // modernVersion is the MCP revision that carries version, identity, and capabilities in the
 // "_meta" of every request. Earlier ("legacy") revisions open with an initialize handshake.

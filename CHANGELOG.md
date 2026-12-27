@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.6.0
+
+This release detects audit events that were deleted from the end of the log.
 
 ### Action required
 
