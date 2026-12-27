@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.5.0
+
+This release adds the stateless MCP revision `2026-07-28` and SSE responses from upstream servers.
+
+### Action required
+
+- **Update anything that matches on error codes.** MCP `2026-07-28` reserves the range toolgate used, and some codes would now mean something else. Pin mismatch is `-31010` (was `-32010`), audit log unavailable `-31011` (was `-32011`), policy `-31020` (was `-32020`), DLP `-31021` (was `-32021`), approval denied `-31022` (was `-32022`), and rate limit `-31029` (was `-32029`).
+
+### Added
+
+- MCP `2026-07-28` for clients and upstream servers. Either side can still use an earlier revision, and toolgate translates between them.
+- Upstream servers over Streamable HTTP can answer with SSE, use sessions, and ask for tool arguments in `Mcp-Param-*` headers. An expired session is reopened and the refused request is sent once more.
+- Questions from a server (`input_required`) are inspected like tool output. The answers are checked for secrets, and shown to reviewers and in the audit log.
+
+### Security fixes
+
+- Server instructions sent when a session opens were passed to the client without inspection.
+- Request metadata (`_meta`) was not checked for `resources/list`, `resources/templates/list`, `prompts/list`, and `tools/list`. Only the fields MCP needs and trace context are now forwarded, and values with known secrets are removed.
+- In `prompts/get` and `completion/complete`, a duplicated JSON key could hide a value from the secret scanner.
+
+### Changed
+
+- With several upstream servers, `tools/list` returns the tools from all pages. Only the first page was read before.
+- `initialize` agrees on a protocol version with the client instead of always answering `2024-11-05` in multi-server mode.
+- HTTP calls to an upstream time out after 30 seconds without response headers, or 5 minutes in total.
+- An upstream HTTP error is reported by its status only, because the response body was not inspected.
+- `subscriptions/listen` is refused in every mode. It never ends with a response, so forwarding it would only block.
+
 ## v0.4.0
 
 This release closes a gap where tools could run without an audit record.

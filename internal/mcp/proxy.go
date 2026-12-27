@@ -26,14 +26,15 @@ import (
 	"github.com/muhammaddani/toolgate/internal/ratelimit"
 )
 
-// Security-specific JSON-RPC 2.0 error codes.
+// Security-specific JSON-RPC 2.0 error codes. They lie outside -32768 to -32000, the range that
+// JSON-RPC and MCP reserve for themselves.
 const (
-	CodePinViolation = -32010
-	CodeAuditFailed  = -32011
-	CodePolicyDenied = -32020
-	CodeDLPBlocked   = -32021
-	CodeHITLDenied   = -32022
-	CodeRateLimited  = -32029
+	CodePinViolation = -31010
+	CodeAuditFailed  = -31011
+	CodePolicyDenied = -31020
+	CodeDLPBlocked   = -31021
+	CodeHITLDenied   = -31022
+	CodeRateLimited  = -31029
 	CodeInternal     = -32603
 
 	codeMethodNotAllowed = -32601
@@ -206,55 +207,13 @@ func (u *StdioUpstream) Close() error {
 	return nil
 }
 
-// HTTPUpstream forwards MCP JSON-RPC calls over Streamable HTTP POST.
-type HTTPUpstream struct {
-	URL    string
-	Client *http.Client
-}
-
-// Call posts a JSON-RPC request to an HTTP MCP server.
-func (h *HTTPUpstream) Call(ctx context.Context, msg Message) (Message, error) {
-	client := h.Client
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
-	}
-	b, err := json.Marshal(msg)
-	if err != nil {
-		return Message{}, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.URL, bytes.NewReader(b))
-	if err != nil {
-		return Message{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return Message{}, err
-	}
-	defer resp.Body.Close()
-
-	var out Message
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMessageBytes)).Decode(&out); err != nil {
-		return Message{}, fmt.Errorf("decode HTTP MCP response: %w", err)
-	}
-	return out, nil
-}
-
-// Notify posts a JSON-RPC notification to an HTTP MCP server.
-func (h *HTTPUpstream) Notify(ctx context.Context, msg Message) error {
-	_, err := h.Call(ctx, msg)
-	return err
-}
-
-// Close is a no-op for HTTPUpstream.
-func (h *HTTPUpstream) Close() error { return nil }
-
 // Firewall enforces pinning, rate limits, DLP, Policy-as-Code, HITL, injection inspection, and audit logging.
 type Firewall struct {
 	upstream Upstream
 	engine   *policy.Engine
 	lockfile *pinning.Lockfile
 	dlp      *dlp.Scanner
+	patterns *dlp.Scanner // known secret formats only, without entropy checks
 	limiter  *ratelimit.Limiter
 	hitl     *hitl.Manager
 	audit    *audit.Store
@@ -284,6 +243,7 @@ func NewFirewall(
 		engine:       engine,
 		lockfile:     lockfile,
 		dlp:          dlp.NewScanner(cfg.DLP.CheckEntropy, cfg.DLP.EntropyThreshold),
+		patterns:     dlp.NewScanner(false, 0),
 		limiter:      ratelimit.New(cfg.RateLimits.Default.RequestsPerMinute, toolLimits),
 		hitl:         hitlMgr,
 		audit:        auditStore,
@@ -310,26 +270,64 @@ func (f *Firewall) Handle(ctx context.Context, agentID string, msg Message) (Mes
 		return Message{}, false // a stray response, not a request
 	}
 
+	msg, req, rpcErr := f.prepare(agentID, msg)
+	if rpcErr != nil {
+		return Message{JSONRPC: "2.0", ID: msg.ID, Error: rpcErr}, true
+	}
+	return finish(msg.Method, req.modern, f.dispatch(ctx, agentID, msg, req)), true
+}
+
+func (f *Firewall) dispatch(ctx context.Context, agentID string, msg Message, req request) Message {
 	switch msg.Method {
 	case "tools/list":
-		return f.handleToolsList(ctx, agentID, msg), true
+		return f.handleToolsList(ctx, agentID, msg)
 	case "tools/call":
-		return f.handleToolsCall(ctx, agentID, msg), true
+		return f.handleToolsCall(ctx, agentID, msg, req)
 	case "resources/read":
-		return f.handleResourceRead(ctx, agentID, msg), true
+		return f.handleResourceRead(ctx, agentID, msg, req)
 	case "prompts/get", "completion/complete":
-		return f.handleInspectedPassthrough(ctx, agentID, msg), true
-	case "initialize", "ping", "logging/setLevel",
-		"resources/list", "resources/templates/list", "prompts/list":
-		return f.passthrough(ctx, msg), true
-	default:
-		// Fail closed: a method the pipeline does not understand cannot be policed.
-		f.recordMethodDenied(agentID, msg.Method, "method is not supported by toolgate")
-		if f.engine.Config().Mode == "enforce" {
-			return errorResponse(msg.ID, codeMethodNotAllowed, fmt.Sprintf("Blocked by toolgate: method %q is not supported", msg.Method), nil), true
+		return f.handleInspectedPassthrough(ctx, agentID, msg, req)
+	case "initialize":
+		if !req.modern {
+			return f.handleOpening(ctx, msg)
 		}
-		return f.passthrough(ctx, msg), true
+	case "server/discover":
+		if !req.modern {
+			return errorResponse(msg.ID, codeInvalidParams, "Invalid params: _meta must contain "+metaVersion, nil)
+		}
+		return f.handleOpening(ctx, msg)
+	case "ping", "logging/setLevel":
+		if !req.modern { // removed from the modern protocol
+			return f.passthrough(ctx, msg)
+		}
+	case "resources/list", "resources/templates/list", "prompts/list":
+		return f.passthrough(ctx, msg)
 	}
+	// Fail closed: a method the pipeline does not understand cannot be policed.
+	f.recordMethodDenied(agentID, msg.Method, "method is not supported by toolgate")
+	// A subscription never ends with a response, so forwarding it would only block.
+	if f.engine.Config().Mode == "enforce" || msg.Method == "subscriptions/listen" {
+		return errorResponse(msg.ID, codeMethodNotAllowed, fmt.Sprintf("Blocked by toolgate: method %q is not supported", msg.Method), nil)
+	}
+	return f.passthrough(ctx, msg)
+}
+
+// handleOpening forwards the first request of a client. The server's instructions are written
+// for the model, so they are inspected like tool output.
+func (f *Firewall) handleOpening(ctx context.Context, msg Message) Message {
+	resp := f.passthrough(ctx, msg)
+	result, ok := parseObject(resp.Result)
+	if resp.Error != nil || !ok {
+		return resp
+	}
+	if text := result.text("instructions"); text != "" {
+		ti := &textInspector{fw: f, cfg: f.engine.Config()}
+		if inspected := ti.text(text); ti.modified {
+			result["instructions"] = quoted(inspected)
+			resp.Result = result.raw()
+		}
+	}
+	return resp
 }
 
 func (f *Firewall) recordMethodDenied(agentID, method, reason string) {
@@ -353,7 +351,7 @@ func (f *Firewall) passthrough(ctx context.Context, msg Message) Message {
 
 // handleInspectedPassthrough forwards methods that carry free-form text in both directions,
 // applying request DLP and response DLP + injection inspection.
-func (f *Firewall) handleInspectedPassthrough(ctx context.Context, agentID string, msg Message) Message {
+func (f *Firewall) handleInspectedPassthrough(ctx context.Context, agentID string, msg Message, req request) Message {
 	cfg := f.engine.Config()
 	trail := auditTrail{fw: f}
 	if cfg.DLP.Enabled && len(msg.Params) > 0 {
@@ -361,7 +359,16 @@ func (f *Firewall) handleInspectedPassthrough(ctx context.Context, agentID strin
 		if err != nil {
 			return errorResponse(msg.ID, -32602, "invalid params", nil)
 		}
+		// Forward what is scanned. With duplicate keys, the server could read a different value.
+		msg.Params, _ = json.Marshal(params)
+		if obj, ok := params.(map[string]any); ok && req.modern {
+			delete(obj, "_meta") // checked in prepare
+			delete(obj, "requestState")
+		}
 		redacted, matches := f.dlp.ScanAndRedactValue(params)
+		if _, _, stateClean := f.scanRetry(request{requestState: req.requestState}); !stateClean {
+			matches = append(matches, dlp.Match{Type: "request_state"})
+		}
 		if len(matches) > 0 && cfg.DLP.OnRequestSecret != "alert" {
 			b, _ := json.Marshal(redacted)
 			trail.record(audit.Event{
@@ -490,7 +497,7 @@ func (f *Firewall) ensureVerified(ctx context.Context, agentID string, cfg polic
 	if !f.lastVerified.IsZero() && time.Since(f.lastVerified) < pinRecheckInterval {
 		return nil
 	}
-	tools, err := listTools(ctx, f.upstream)
+	tools, err := listTools(ctx, f.upstream, object{})
 	if err != nil {
 		return err
 	}
@@ -499,7 +506,7 @@ func (f *Firewall) ensureVerified(ctx context.Context, agentID string, cfg polic
 	return nil
 }
 
-func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Message) Message {
+func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Message, req request) Message {
 	var params struct {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
@@ -518,8 +525,9 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 	// Redact arguments early for safe audit logging
 	redactedVal, dlpMatches := f.dlp.ScanAndRedactValue(params.Arguments)
 	redactedArgs, _ := redactedVal.(map[string]any)
-	redactedArgsJSONBytes, _ := json.Marshal(redactedArgs)
-	redactedArgsJSON := string(redactedArgsJSONBytes)
+	redactedInput, inputMatches, stateClean := f.scanRetry(req)
+	dlpMatches = append(dlpMatches, inputMatches...)
+	redactedArgsJSON := auditedArgs(redactedArgs, redactedInput)
 
 	// Stage 1: Tool Pinning & Poisoning Check
 	if cfg.Pinning.Enabled {
@@ -570,7 +578,7 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 			types = append(types, m.Type)
 		}
 		reason := fmt.Sprintf("sensitive secret/PII detected in tool arguments (%s)", strings.Join(types, ", "))
-		if cfg.DLP.OnRequestSecret == "block" {
+		if cfg.DLP.OnRequestSecret == "block" || (cfg.DLP.OnRequestSecret == "redact" && !stateClean) {
 			trail.record(audit.Event{
 				AgentID:      agentID,
 				ToolName:     params.Name,
@@ -585,6 +593,7 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 			}
 		} else if cfg.DLP.OnRequestSecret == "redact" {
 			forwardArgs = redactedArgs
+			req.inputResponses = redactedInput
 		}
 	}
 
@@ -653,12 +662,11 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 	}
 
 	// Rebuild params if arguments were redacted
-	forwardParams, _ := json.Marshal(map[string]any{
+	forwardMsg := msg
+	forwardMsg.Params = req.forwardParams(map[string]any{
 		"name":      params.Name,
 		"arguments": forwardArgs,
 	})
-	forwardMsg := msg
-	forwardMsg.Params = forwardParams
 
 	// Stage 5: Execute upstream MCP tool
 	// Recorded before the upstream runs, so nothing executes without an audit entry.
@@ -727,7 +735,7 @@ func (f *Firewall) handleToolsCall(ctx context.Context, agentID string, msg Mess
 	return resp
 }
 
-func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg Message) Message {
+func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg Message, req request) Message {
 	var params struct {
 		URI string `json:"uri"`
 	}
@@ -740,8 +748,8 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 	trail := auditTrail{fw: f}
 	args := map[string]any{"uri": params.URI}
 	redactedVal, _ := f.dlp.ScanAndRedactValue(args)
-	redactedBytes, _ := json.Marshal(redactedVal)
-	redactedArgsJSON := string(redactedBytes)
+	redactedInput, inputMatches, stateClean := f.scanRetry(req)
+	redactedArgsJSON := auditedArgs(redactedVal, redactedInput)
 
 	if allowed, _ := f.limiter.Allow(agentID, "resource:read"); !allowed {
 		reason := "rate limit exceeded for resources/read"
@@ -756,6 +764,26 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 		})
 		if enforce {
 			return errorResponse(msg.ID, CodeRateLimited, "Blocked by toolgate: "+reason, nil)
+		}
+	}
+
+	if cfg.DLP.Enabled && len(inputMatches) > 0 && cfg.DLP.OnRequestSecret != "alert" {
+		if cfg.DLP.OnRequestSecret == "redact" && stateClean {
+			req.inputResponses = redactedInput
+		} else {
+			reason := "sensitive secret/PII detected in the input sent with resources/read"
+			trail.record(audit.Event{
+				AgentID:      agentID,
+				ToolName:     "resource:read",
+				ArgsRedacted: redactedArgsJSON,
+				Decision:     "DLP_BLOCKED",
+				RuleID:       "dlp/request",
+				Risk:         string(policy.RiskCritical),
+				Reason:       reason,
+			})
+			if enforce {
+				return errorResponse(msg.ID, CodeDLPBlocked, "Blocked by toolgate DLP: "+reason, nil)
+			}
 		}
 	}
 
@@ -820,7 +848,7 @@ func (f *Firewall) handleResourceRead(ctx context.Context, agentID string, msg M
 	// Forward only the URI that was evaluated: the raw params could carry duplicate or
 	// case-variant keys that the upstream parses differently from toolgate.
 	forwardMsg := msg
-	forwardMsg.Params, _ = json.Marshal(args)
+	forwardMsg.Params = req.forwardParams(map[string]any{"uri": params.URI})
 	// Recorded before the upstream runs, so nothing executes without an audit entry.
 	trail.record(audit.Event{
 		AgentID:      agentID,
@@ -983,6 +1011,20 @@ func (f *Firewall) inspectResponse(resp Message, cfg policy.Config) (Message, st
 		return resp, "ALLOW", "Executed safely."
 	}
 	if obj, ok := result.(map[string]any); ok {
+		if kind, present := obj["resultType"]; present {
+			if name, _ := kind.(string); !knownResultType(name) {
+				note := "The upstream returned a result type toolgate cannot inspect."
+				return errorResponse(resp.ID, CodeInternal, "Blocked by toolgate: "+note, nil), "UPSTREAM_ERROR", note
+			}
+		}
+		// Questions for the user or the model. requestState is opaque and must stay unchanged.
+		if questions, ok := obj["inputRequests"].(map[string]any); ok {
+			for _, q := range questions {
+				if question, ok := q.(map[string]any); ok {
+					question["params"] = ti.walk(question["params"])
+				}
+			}
+		}
 		ti.blocks(obj["content"])
 		ti.blocks(obj["contents"])
 		if sc, ok := obj["structuredContent"]; ok {
@@ -1028,6 +1070,17 @@ func decodeJSON(raw json.RawMessage) (any, error) {
 	var v any
 	err := dec.Decode(&v)
 	return v, err
+}
+
+// auditedArgs renders what the audit log and reviewers see. Answers to an earlier
+// "input_required" result are shown next to the arguments.
+func auditedArgs(redactedArgs, redactedInput any) string {
+	shown := redactedArgs
+	if redactedInput != nil {
+		shown = map[string]any{"arguments": redactedArgs, "inputResponses": redactedInput}
+	}
+	b, _ := json.Marshal(shown)
+	return string(b)
 }
 
 func (f *Firewall) recordAudit(ev audit.Event) error {
@@ -1126,6 +1179,17 @@ func (f *Firewall) HTTPHandler(defaultAgentID string) http.Handler {
 			_ = json.NewEncoder(w).Encode(errorResponse(nil, -32700, "parse error", nil))
 			return
 		}
+		reply := func(status int, resp Message) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(resp)
+		}
+		if len(msg.ID) > 0 {
+			if rpcErr := checkHTTPHeaders(r.Header, msg); rpcErr != nil {
+				reply(http.StatusBadRequest, Message{JSONRPC: "2.0", ID: msg.ID, Error: rpcErr})
+				return
+			}
+		}
 		agentID := r.Header.Get("X-Agent-ID")
 		if agentID == "" {
 			agentID = defaultAgentID
@@ -1135,38 +1199,29 @@ func (f *Firewall) HTTPHandler(defaultAgentID string) http.Handler {
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
+		status := http.StatusOK
+		if _, modern := requestVersion(msg.Params); modern {
+			status = httpStatus(resp.Error)
+		}
+		reply(status, resp)
 	})
 }
 
-// FetchTools queries initialize + tools/list on an Upstream to support `toolgate pin`.
+// FetchTools retrieves the tool manifest of an upstream server to support `toolgate pin`.
 func FetchTools(ctx context.Context, upstream Upstream) ([]pinning.ToolDefinition, error) {
-	initMsg := Message{
-		JSONRPC: "2.0",
-		ID:      json.RawMessage(`1`),
-		Method:  "initialize",
-		Params:  json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"toolgate-pin","version":"0.1.0"}}`),
-	}
-	if _, err := upstream.Call(ctx, initMsg); err != nil {
-		return nil, fmt.Errorf("upstream initialize failed: %w", err)
-	}
-	_ = upstream.Notify(ctx, Message{JSONRPC: "2.0", Method: "notifications/initialized"})
-
-	return listTools(ctx, upstream)
+	return listTools(ctx, Adapt(upstream), object{})
 }
 
 // listTools retrieves the complete tool manifest, following pagination cursors.
-func listTools(ctx context.Context, upstream Upstream) ([]pinning.ToolDefinition, error) {
+func listTools(ctx context.Context, upstream Upstream, params object) ([]pinning.ToolDefinition, error) {
 	const maxPages = 100
 	var tools []pinning.ToolDefinition
-	params := json.RawMessage(`{}`)
 	for page := 0; page < maxPages; page++ {
 		resp, err := upstream.Call(ctx, Message{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage(`2`),
 			Method:  "tools/list",
-			Params:  params,
+			Params:  params.raw(),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("upstream tools/list failed: %w", err)
@@ -1185,7 +1240,7 @@ func listTools(ctx context.Context, upstream Upstream) ([]pinning.ToolDefinition
 		if parsed.NextCursor == "" {
 			return tools, nil
 		}
-		params, _ = json.Marshal(map[string]string{"cursor": parsed.NextCursor})
+		params["cursor"] = quoted(parsed.NextCursor)
 	}
 	return nil, fmt.Errorf("upstream tools/list exceeded %d pages", maxPages)
 }

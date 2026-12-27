@@ -127,6 +127,18 @@ Try pinning a compromised server with `-rug-pull` — `toolgate` refuses immedia
 
 The operator token (`--api-token`) approves calls; the agent token (`--mcp-token`) only reaches `/mcp`. They must differ, so an agent cannot approve its own calls. Both are required when listening beyond loopback, and `toolgate` refuses to start without them. For real use, set them only through the environment variables and omit the flags, since command lines are visible to other local processes.
 
+**MCP versions and transports.** Clients and upstream servers can use different MCP revisions; toolgate translates between them:
+
+| | Supported |
+|---|---|
+| MCP revisions | `2026-07-28` (stateless), and `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` |
+| Upstream servers | stdio, and Streamable HTTP with JSON or SSE responses |
+| Clients | stdio, and Streamable HTTP with JSON responses |
+
+Not relayed: progress and log notifications, `subscriptions/listen`, protocol extensions such as tasks, and requests that servers of older revisions start themselves (sampling, elicitation, roots). In `2026-07-28`, servers ask these questions through an `input_required` result, which toolgate inspects and passes on. If a held call asks such a question, its retry needs a second approval.
+
+Requests that toolgate blocks return these JSON-RPC error codes: `-31010` pin mismatch, `-31011` audit log unavailable, `-31020` policy, `-31021` DLP, `-31022` approval denied or expired, `-31029` rate limit.
+
 **Multi-server aggregation mode** (routes `workspace__*` and `analytics__*` + protects `resources/read` — see [examples/policies/multi-server.yaml](examples/policies/multi-server.yaml)):
 
 ```bash
@@ -167,8 +179,8 @@ Measured via `go test -run=^$ -bench=. -benchmem ./internal/mcp` (Intel i5-10300
 |---|---:|---:|---:|
 | Policy-as-Code Evaluation (`BenchmarkPolicyEvaluate`) | **0.86 µs** | 81 B | 4 |
 | Bidirectional DLP Scan + Redact (`BenchmarkDLPScanAndRedact`) | **37.5 µs** | 34 B | 2 |
-| Full Firewall Deny Path (`BenchmarkFirewallDenyPath`) | **57.9 µs** | 1.6 KB | 27 |
-| Full Firewall Allow Path — Pinning + Rate Limit + Req/Res DLP + Policy + Injection Guard (`BenchmarkFirewallAllowPath`) | **94.0 µs (< 0.1 ms)** | 2.5 KB | 50 |
+| Full Firewall Deny Path (`BenchmarkFirewallDenyPath`) | **57.9 µs** | 2.8 KB | 48 |
+| Full Firewall Allow Path — Pinning + Rate Limit + Req/Res DLP + Policy + Injection Guard (`BenchmarkFirewallAllowPath`) | **94.0 µs (< 0.1 ms)** | 5.0 KB | 85 |
 
 ---
 

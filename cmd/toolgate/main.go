@@ -21,7 +21,7 @@ import (
 	"github.com/muhammaddani/toolgate/internal/policy"
 )
 
-const version = "0.4.0"
+const version = mcp.Version
 
 const starterPolicy = `version: 1
 mode: enforce
@@ -438,6 +438,8 @@ func buildRuntime(
 		_ = store.Close()
 		return nil, nil, nil, err
 	}
+
+	upstream = mcp.Adapt(upstream)
 
 	hitlMgr := hitl.NewManager(cfg.HITL.WebhookURL)
 	tgToken := cfg.HITL.Telegram.BotToken
