@@ -41,6 +41,9 @@ type VerifyResult struct {
 	TotalEvents int    `json:"total_events"`
 	BrokenAtSeq int64  `json:"broken_at_seq,omitempty"`
 	Detail      string `json:"detail"`
+	// HeadSeq and HeadHash name the newest event of a valid log. Kept elsewhere, they serve as a Checkpoint.
+	HeadSeq  int64  `json:"head_seq"`
+	HeadHash string `json:"head_hash"`
 }
 
 // Store wraps a SQLite database with serialized hash-chained writes.
@@ -82,7 +85,12 @@ func Open(dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init audit schema: %w", err)
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db}
+	if err := s.initHead(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init audit head: %w", err)
+	}
+	return s, nil
 }
 
 // OpenReadOnly opens an existing audit log without creating, migrating, or modifying it.
@@ -122,16 +130,8 @@ func (s *Store) Record(ev Event) (Event, error) {
 	}
 	defer tx.Rollback() // no-op after Commit
 
-	var prevHash string
-	var nextSeq int64
-	row := tx.QueryRow(`SELECT seq, event_hash FROM audit_events ORDER BY seq DESC LIMIT 1`)
-	switch err := row.Scan(&nextSeq, &prevHash); err {
-	case sql.ErrNoRows:
-		nextSeq = 1
-		prevHash = genesisHash
-	case nil:
-		nextSeq++
-	default:
+	nextSeq, prevHash, err := nextLink(tx)
+	if err != nil {
 		return Event{}, fmt.Errorf("query previous audit hash: %w", err)
 	}
 
@@ -158,6 +158,9 @@ func (s *Store) Record(ev Event) (Event, error) {
 	)
 	if err != nil {
 		return Event{}, fmt.Errorf("insert audit event: %w", err)
+	}
+	if err := writeHead(tx, Checkpoint{Seq: ev.Seq, Hash: ev.EventHash}); err != nil {
+		return Event{}, fmt.Errorf("update audit head: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return Event{}, fmt.Errorf("commit audit event: %w", err)
@@ -198,12 +201,10 @@ func (s *Store) List(limit int) ([]Event, error) {
 	return events, rows.Err()
 }
 
-// VerifyChain validates the entire hash chain from sequence 1 to tip.
-func (s *Store) VerifyChain() (VerifyResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	rows, err := s.db.Query(
+// walkChain validates the events that are in the table, from the first one on. It stores the hash
+// of each event whose seq is a key of found.
+func walkChain(tx *sql.Tx, found map[int64]string) (VerifyResult, error) {
+	rows, err := tx.Query(
 		`SELECT seq, timestamp, agent_id, tool_name, args_redacted, decision, rule_id, risk, reviewer, reason, prev_hash, event_hash
 		 FROM audit_events ORDER BY seq ASC`,
 	)
@@ -253,6 +254,9 @@ func (s *Store) VerifyChain() (VerifyResult, error) {
 			}, nil
 		}
 
+		if _, wanted := found[ev.Seq]; wanted {
+			found[ev.Seq] = ev.EventHash
+		}
 		expectedPrev = ev.EventHash
 		expectedSeq++
 	}
@@ -264,6 +268,8 @@ func (s *Store) VerifyChain() (VerifyResult, error) {
 		Valid:       true,
 		TotalEvents: count,
 		Detail:      fmt.Sprintf("All %d audit event(s) verified with intact SHA-256 hash chain.", count),
+		HeadSeq:     expectedSeq - 1,
+		HeadHash:    expectedPrev,
 	}, nil
 }
 

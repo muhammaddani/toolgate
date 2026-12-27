@@ -121,7 +121,7 @@ Usage:
   toolgate proxy [--policy toolgate.yaml] [--audit toolgate-audit.db] [--dashboard 127.0.0.1:8787] [--api-token TOKEN] [-- <upstream-cmd> [args...]]
   toolgate serve [--policy toolgate.yaml] [--audit toolgate-audit.db] [--listen 127.0.0.1:8787] [--api-token TOKEN] [--mcp-token TOKEN] [-- <upstream-cmd> [args...]]
   toolgate policy test --policy toolgate.yaml --tool <name> [--args '{"k":"v"}']
-  toolgate audit verify [--audit toolgate-audit.db]
+  toolgate audit verify [--audit toolgate-audit.db] [--checkpoint saved.json]
   toolgate mcp [--policy toolgate.yaml] [--audit toolgate-audit.db]`)
 }
 
@@ -370,23 +370,40 @@ func cmdPolicy(args []string) int {
 
 func cmdAudit(args []string) int {
 	if len(args) == 0 || args[0] != "verify" {
-		fmt.Fprintln(os.Stderr, "usage: toolgate audit verify [--audit toolgate-audit.db]")
+		fmt.Fprintln(os.Stderr, "usage: toolgate audit verify [--audit toolgate-audit.db] [--checkpoint saved.json]")
 		return 2
 	}
 	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
-	auditPath := fs.String("audit", "toolgate-audit.db", "Path to SQLite audit database")
+	auditPath := fs.String("audit", "toolgate-audit.db", "Path to SQLite audit database (opened read-only)")
+	checkpointPath := fs.String("checkpoint", "", "Saved output of an earlier verify; the log must still contain its newest event")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
 
-	store, err := audit.Open(*auditPath)
+	var checkpoints []audit.Checkpoint
+	if *checkpointPath != "" {
+		data, err := os.ReadFile(*checkpointPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to read checkpoint: %v\n", err)
+			return 2
+		}
+		cp, err := audit.ParseCheckpoint(data)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 2
+		}
+		checkpoints = append(checkpoints, cp)
+	}
+
+	// Read-only, so a missing log is an error and not a new, empty one.
+	store, err := audit.OpenReadOnly(*auditPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to open audit db: %v\n", err)
 		return 2
 	}
 	defer store.Close()
 
-	res, err := store.VerifyChain()
+	res, err := store.VerifyChain(checkpoints...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "verification error: %v\n", err)
 		return 2

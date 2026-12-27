@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Action required
+
+- **Verify your audit log after upgrading.** Events that were deleted from its end under an earlier version may now be reported.
+- **Check scripts that run `toolgate audit verify`.** It exits with code 2 if the log does not exist. Before, it created an empty log and reported it as valid.
+
+### Security fixes
+
+- Deleting the newest events left a log that verified as intact. toolgate now records the newest event separately. After a deletion, new events no longer fill the gap, so it stays visible.
+
+### Added
+
+- `toolgate audit verify --checkpoint saved.json` compares the log with the saved output of an earlier run. This also detects a log that was rewritten completely.
+- `toolgate audit verify` prints `head_seq` and `head_hash`, which name the newest event.
+
 ## v0.5.0
 
 This release adds the stateless MCP revision `2026-07-28` and SSE responses from upstream servers.

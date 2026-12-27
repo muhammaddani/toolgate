@@ -24,7 +24,7 @@ AI Agents connected to databases, filesystems, and external APIs via the **Model
 - **Multi-Server MCP Aggregation & Resource Guard:** Multiplexes multiple upstream MCP servers (`stdio` and Streamable HTTP) with automatic `<server>__<tool>` namespacing and enforces Policy-as-Code + DLP + prompt-injection quarantine on both `tools/call` and `resources/read`.
 - **Cryptographic Tool Pinning:** Locks every upstream tool's canonical SHA-256 hash in `toolgate.lock.json` and detects hidden prompt-injection instructions in tool descriptions (*rug-pull / tool poisoning defense*).
 - **Human-in-the-Loop (HITL) Dashboard & Telegram Bot:** Suspends high-risk calls (e.g., `SQL DELETE/UPDATE`) with bounded TTLs and streams real-time approval cards via SSE to an embedded dashboard (`//go:embed`, optionally protected by constant-time Bearer `--api-token` auth) or interactive **Telegram Bot Approve/Deny buttons**.
-- **Tamper-Evident Audit Ledger:** Every allow, deny, redaction, quarantine, and human decision is stored in a SHA-256 hash-chained SQLite log verifiable via `toolgate audit verify`.
+- **Tamper-Evident Audit Ledger:** Every allow, deny, redaction, quarantine, and human decision is stored in a SHA-256 hash-chained SQLite log verifiable via `toolgate audit verify`. Changed, deleted, or reordered events are detected, including deletions at the end.
 
 ---
 
@@ -151,6 +151,17 @@ Requests that toolgate blocks return these JSON-RPC error codes: `-31010` pin mi
 ```bash
 ./toolgate audit verify --audit toolgate-audit.db
 ```
+
+The exit code is `0` for an intact log, `1` if it was tampered with, and `2` if it is missing or unreadable.
+
+Someone who can write to the database can also rewrite all of it consistently. To detect that, save the output where the machine running toolgate cannot change it, and compare against it next time:
+
+```bash
+./toolgate audit verify > new.json                            # first run; store new.json elsewhere as saved.json
+./toolgate audit verify --checkpoint saved.json > new.json    # later runs; replace saved.json if this succeeds
+```
+
+Events added since the last saved checkpoint are not covered, so save one regularly.
 
 ### 6. Inspect toolgate from an MCP Client (Read-Only)
 

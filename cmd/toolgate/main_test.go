@@ -1,8 +1,11 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/muhammaddani/toolgate/internal/audit"
 	"github.com/muhammaddani/toolgate/internal/policy"
 )
 
@@ -41,4 +44,52 @@ func TestStarterPolicyRejectsStackedSQL(t *testing.T) {
 			t.Errorf("%q: got %s, want %s", sql, got, want)
 		}
 	}
+}
+
+func TestAuditVerifyExitCodes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.db")
+	verify := func(want int, extra ...string) {
+		t.Helper()
+		if got := cmdAudit(append([]string{"verify", "--audit", path}, extra...)); got != want {
+			t.Fatalf("exit code %d, want %d", got, want)
+		}
+	}
+
+	verify(2) // a deleted log is an error, not a valid empty one
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("verify created the log")
+	}
+
+	record := func() audit.Event {
+		t.Helper()
+		store, err := audit.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		ev, err := store.Record(audit.Event{ToolName: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+	record()
+	last := record()
+	verify(0)
+
+	saved := filepath.Join(dir, "saved.json")
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(saved, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"valid": true, "head_seq": 2, "head_hash": "` + last.EventHash + `"}`)
+	verify(0, "--checkpoint", saved)
+	write(`{"valid": true, "head_seq": 3, "head_hash": "` + last.EventHash + `"}`)
+	verify(1, "--checkpoint", saved)
+	write(`{}`)
+	verify(2, "--checkpoint", saved)
+	verify(2, "--checkpoint", saved+".missing")
 }
